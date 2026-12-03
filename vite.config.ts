@@ -30,6 +30,8 @@ export default defineConfig(({ command }) => ({
   plugins: [react(), viteSingleFile(), cspPlugin()],
   // The page never preloads a module (everything is inlined); the polyfill's fetch() would only be dead code in a page that forbids the network.
   build: { modulePreload: { polyfill: false } },
+  // The bundled samples (src/samples/data) are gzip files imported with ?inline, which Vite does not know as assets.
+  assetsInclude: ['**/*.jsonl.gz'],
   server: { fs: { allow: [path.resolve(import.meta.dirname, '..'), import.meta.dirname] } },
   // The dev-only fixture autoload needs the fixtures dir; a production build must not carry a local path.
   define: command === 'serve' ? { __FIXTURES_DIR__: JSON.stringify(path.resolve(import.meta.dirname, '..')) } : {},

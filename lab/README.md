@@ -18,6 +18,7 @@ Authorized use only: your own lab, your own Mac. Never extract or run samples on
 | `lab-run.sh` | The one-command run: clone both VMs, cable, isolation check, eslogger streaming to the host, unzip in the guest, launch by recipe, wait, collect post-state and pcap, delete the clones. Writes `runs/<name>/<run-id>/`. |
 | `guest-collect.sh` | Runs in the guest after a run: BTM items, launch agent and daemon folders, crontabs, process list. |
 | `guest-benign.sh` | Runs in the guest for `lab-run.sh --baseline benign`: ordinary activity (recon, developer tools, files, zip and tar, a curl download, a preference, an SSH key, an empty package install, an app, launchctl, Python). Nothing in it is an attack. |
+| `trim-capture.py`, `make-samples.sh` | Cut a lab capture down to one sample's own processes (and renumber its events), and rebuild the five captures bundled with the page (`src/samples/data/*.jsonl.gz`, shown on the home page) from the lab's pinned runs. The same bytes every time. |
 | `summarize-core.ts`, `summarize-cli.ts`, `expected/` | Runs Ficus's own model and rules over a capture, lists the findings, and compares them with the behaviors public reports describe (`expected/<Family>.tsv`) into a `gap.md`: hit, miss, gap, review. See `expected/README.md`. |
 
 ## The images

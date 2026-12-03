@@ -23,7 +23,7 @@ npm run serve   # http://localhost:4173
 
 For a sensitive capture, prefer the local build: you then run the code you checked out. The hosted copy keeps its sessions under an origin that every GitHub Pages project of that account shares ([details](docs/sessions-and-storage.md)).
 
-**2. Get a capture.** A safe sample that shows every rule, with an answer key beside it:
+**2. Get a capture.** Nothing to record yet? The home page has five **real samples** to open (HeartBreaker, AMOS, RustDoor, KoiStealer, Banshee): captures of real malware run in the [lab](lab/README.md), trimmed to the sample's own processes and bundled in the page, so they work offline. Or a hand-built capture that shows every rule, with an answer key beside it:
 
 ```bash
 scripts/ficus-lab.sh synthetic   # writes scratch/ficus-lab-synthetic.jsonl
