@@ -467,6 +467,14 @@ button.primary.accent.new { min-height: 40px; padding: 0 18px 0 14px; gap: 8px; 
 .steps li strong { display: block; color: var(--text); font-size: 14px; margin-bottom: 2px; }
 .steps li::before { content: ''; position: absolute; top: -6px; left: 0; width: 10px; height: 10px; border-radius: 50%; background: var(--node); }
 .howto .events { margin: 0; }
+.sample-cards { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.sample-card { border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--frame); padding: 12px 14px; display: grid; gap: 6px; justify-items: start; }
+.sample-card p { margin: 0; font-size: 13px; line-height: 1.55; color: var(--muted); max-width: 70ch; }
+.sample-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.sample-note { margin: 10px 0 0; padding: 10px 14px; border: 1px solid var(--border); border-left: 3px solid var(--accent);
+  border-radius: var(--radius-card); background: var(--frame); display: grid; gap: 4px; }
+.sample-note p, .sample-note ul { margin: 0; }
+.sample-note ul { padding-left: 18px; color: var(--muted); }
 .contribute a, .caption a { color: var(--accent); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
 .contribute a:hover, .caption a:hover { color: var(--text); }
 

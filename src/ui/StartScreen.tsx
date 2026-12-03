@@ -5,6 +5,7 @@ import type { Session } from '../session/store';
 import { Canopy, RootField, RootSwatch, TRUNKS, Wordmark } from './Brand';
 import { ImportSession } from './ConfirmedTab';
 import { guideHref } from './route';
+import { SAMPLES, sampleFile, sampleSessionName, type Sample } from '../samples/catalog';
 import { CommandBlock, GuideLink } from './SessionScreen';
 import { StoreErrorBanner } from './StoreErrorBanner';
 import { useSession } from './session-context';
@@ -37,6 +38,27 @@ export function StartScreen() {
   /** A saved copy that differs from what this browser holds, offered for reimport in its session's row. */
   const [offer, setOffer] = useState<{ id: string; folder: string; copy: SavedCopy; diff: ExportDiff } | null>(null);
   const [offerError, setOfferError] = useState<string | null>(null);
+  /** The bundled sample being opened, so its card cannot be pressed twice. */
+  const [opening, setOpening] = useState<string | null>(null);
+  const [sampleError, setSampleError] = useState<string | null>(null);
+
+  /**
+   * Opens a bundled sample: its own session, made the first time and found by name after that, with the capture loaded
+   * into it. Loading the same capture again changes nothing (the store matches it by fingerprint), so opening a sample
+   * you have opened before just brings it back, with your verdicts.
+   */
+  const openSample = async (sample: Sample) => {
+    setOpening(sample.id); setSampleError(null);
+    try {
+      const name = sampleSessionName(sample);
+      const session = c.sessions.find(x => x.name === name) ?? await c.createSession(name);
+      if (!session) return;   // the banner explains
+      await c.openSession(session.id);
+      await c.loadFiles([await sampleFile(sample)]);
+    } catch (e) {
+      setSampleError(`Could not open ${sample.title}: ${e instanceof Error ? e.message : String(e)}`);
+    } finally { setOpening(null); }
+  };
 
   /**
    * Opens a session, first looking in the folder Save session writes into for a saved copy of it. When one turns up
@@ -209,6 +231,30 @@ export function StartScreen() {
               what each process wrote and copied; <span className="mono">btm_*</span> records login items, launch agents and daemons.</p>
             <p className="small guide-pointer">New to macOS investigations? <a href={guideHref()}>Read the guide</a>: how to
               capture, what the events and fields mean, what an intrusion looks like, and a safe practice run.</p>
+          </section>
+
+          <section className="howto samples" aria-labelledby="samples-h">
+            <h2 id="samples-h">Or look at a real one</h2>
+            <p className="muted">Five captures of real malware, run in the Ficus lab: a throwaway macOS virtual machine on a fake
+              internet, so nothing reached a real server. Each is trimmed to the sample’s own processes. They open in a session
+              of their own, in this browser, like a capture you drop in.</p>
+            <ul className="sample-cards" aria-label="Bundled samples">
+              {SAMPLES.map(s => (
+                <li key={s.id} className="sample-card">
+                  <div className="sample-head">
+                    <strong>{s.title}</strong>
+                    <span className="chip">{s.kind}</span>
+                    <span className="muted small">from {s.source}</span>
+                  </div>
+                  <p>{s.story}</p>
+                  <button className="primary accent" aria-label={`Open ${s.title}`} aria-busy={opening === s.id}
+                    disabled={opening !== null} onClick={() => { void openSample(s); }}>
+                    {opening === s.id ? 'Opening…' : 'Open it'}
+                  </button>
+                </li>
+              ))}
+            </ul>
+            {sampleError && <p role="alert" className="error">{sampleError}</p>}
           </section>
 
           <section className="howto contribute" aria-labelledby="contrib-h">

@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState, type DragEvent } from 'react';
+import { sampleFile, sampleForSession } from '../samples/catalog';
 import { handlesSupported, pickCaptureFiles, sourcedFromDrop } from '../session/capture-files';
 import { Fig, Mark, Wordmark } from './Brand';
 import { TimelineView } from './TimelineView';
@@ -270,6 +271,33 @@ function Coverage() {
   );
 }
 
+/**
+ * Inside a session opened from a bundled sample: what it is, and what to open first. It is found by the session's name,
+ * so renaming the session takes it away, and a sample whose capture is not loaded (a reopened session) offers to load it.
+ */
+function SampleNote() {
+  const c = useSession();
+  const sample = sampleForSession(c.session?.name ?? '');
+  const [error, setError] = useState<string | null>(null);
+  if (!sample) return null;
+  const load = async () => {
+    setError(null);
+    try { await c.loadFiles([await sampleFile(sample)]); } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+  };
+  return (
+    <aside className="sample-note" aria-label={`About the ${sample.title} sample`}>
+      <p><strong>{sample.title}</strong> <span className="chip">{sample.kind}</span> <span className="muted small">a real sample from {sample.source}, run in the Ficus lab and trimmed to its own processes</span></p>
+      <p>{sample.story}</p>
+      <p className="small"><strong>What to look at</strong></p>
+      <ul className="small">{sample.lookAt.map(l => <li key={l}>{l}</li>)}</ul>
+      {!c.capture && (
+        <p><button className="primary" disabled={c.progress !== null} onClick={() => { void load(); }}>Load the sample</button></p>
+      )}
+      {error && <p role="alert" className="error">{error}</p>}
+    </aside>
+  );
+}
+
 export function SessionScreen() {
   const c = useSession();
   const session = c.session!;
@@ -351,6 +379,7 @@ export function SessionScreen() {
         {c.view !== 'confirmed' && saver.done && <p role="status" className="save-note small">{saver.done}</p>}
         {c.view !== 'confirmed' && <ReportStatus r={report} className="save-note" />}
         {saveError && <p role="alert" className="error">{saveError}</p>}
+        <SampleNote />
         <Counts />
         <CaptureInfo />
         <Coverage />
