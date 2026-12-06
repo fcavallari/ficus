@@ -32,6 +32,16 @@ Two things keep the copy from being forgotten:
 - `.githooks/pre-commit` runs when a commit touches one of the sources. It writes the copy and stops the commit, so the plugin repo gets its commit first. Turn it on once per clone with `git config core.hooksPath .githooks`.
 - `test/plugin-sync.test.ts` fails when the plugin checkout's copy is behind, or when its latest commit there is. It is skipped where no checkout exists (the Pages build).
 
+## The cleaner's copy
+
+The capture cleaner keeps the indicators' paths so that `known-indicator` still fires on a cleaned capture, and it runs on its own (on the Mac being investigated, and inside the MCP extension). So `scripts/ficus-clean.jq` holds a generated block between `# BEGIN GENERATED INDICATORS` and `# END GENERATED INDICATORS`. After changing `src/rules/indicators.json`, run:
+
+```bash
+node scripts/gen-clean-indicators.mjs     # rewrites the block; --check changes nothing and exits 1 when it is behind
+```
+
+`test/clean-indicators.test.ts` fails when the block is behind, and checks that every path, launch plist and command-line indicator still matches after cleaning. The pre-commit hook rewrites the block and stops the commit when it is behind.
+
 ## Roadmap
 
 XPC connection edges are planned.

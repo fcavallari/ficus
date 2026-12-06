@@ -161,6 +161,22 @@ def PROTECTED: {
   "publish": true, "info": true, "search": true, "rm": true, "kill": true, "print": true, "help": true, "version": true
 };
 
+# ---- indicators that are kept ------------------------------------------------------------------------------
+# The known-indicator rule (src/rules/indicators.ts) matches paths and URL paths that vendors published for named malware
+# families: ~/.n2/, /tmp/kworker, /Users/Shared/.sld, http://…/task/mac. A cleaned capture keeps them, so the rule still
+# fires on it: a name in a cleaned place stays when the path up to it is the start of one of those paths (kept_indicator),
+# and a URL path that ends in one keeps it (clean_url). Only the indicator's own names stay: in ~/.local/security/notes.txt
+# `notes.txt` is cleaned, and a folder that only shares a name with one (~/Documents/security) is cleaned like any other.
+# The data comes from src/rules/indicators.json; run node scripts/gen-clean-indicators.mjs after changing it.
+# BEGIN GENERATED INDICATORS (scripts/gen-clean-indicators.mjs, from src/rules/indicators.json; do not edit by hand)
+# A path indicator's names, kept in a cleaned place when the path up to them is the start of the indicator
+# (kept_indicator), and the URL paths a command-line indicator names (clean_url). Lower-case, as the cleaner compares.
+def INDICATOR_NAMES: {".local":true,".lock":true,".macos":true,".n2":true,".npl":true,".pd":true,".pwd":true,".sld":true,".vscode":true,".zsh_init_success":true,"airportpaird":true,"application support":true,"applications":true,"bin":true,"caches":true,"calendarfocusext":true,"cdrivers":true,"cdrivers.zip":true,"cloudkitdaemon":true,"com.apple.qtop":true,"com.apple.safari.ck":true,"com.onedrive.launcher.plist":true,"containers":true,"contents":true,"coreldraw":true,"cross-platform bridges.zip":true,"discord.app":true,"findertools":true,"folders":true,"frameworks":true,"growth":true,"hidden risk behind new surge of bitcoin price.app":true,"icloud_helper":true,"installeralert.app":true,"jami":true,"kworker":true,"launchagents":true,"lib":true,"library":true,"local":true,"macos":true,"macpatch.sh":true,"mediapatcher.app":true,"metadata":true,"mirotalk":true,"mirotalk.app":true,"preferences":true,"qtop":true,"root":true,"safari.app":true,"safaribrower":true,"safaribrowser":true,"security":true,"security.zip":true,"shared":true,"softwareupdate":true,"system update":true,"t":true,"telegram 2":true,"tmp":true,"us.zoom.zoomdaemon.plist":true,"useragent":true,"users":true,"usr":true,"var":true,"versus.app":true,"volumes":true,"vscode-bootstrap.sh":true,"zoom_sdk_support.scpt":true};
+def INDICATOR_PREFIXES: {"/applications":true,"/applications/discord.app":true,"/applications/discord.app/contents":true,"/applications/discord.app/contents/macos":true,"/applications/discord.app/contents/macos/.lock":true,"/library":true,"/library/application support":true,"/library/application support/frameworks":true,"/library/application support/frameworks/telegram 2":true,"/library/caches":true,"/library/caches/com.apple.safari.ck":true,"/library/cloudkitdaemon":true,"/tmp":true,"/tmp/.zsh_init_success":true,"/tmp/growth":true,"/tmp/icloud_helper":true,"/tmp/kworker":true,"/users":true,"/users/shared":true,"/users/shared/.pd":true,"/users/shared/.pwd":true,"/users/shared/.sld":true,"/users/shared/findertools":true,"/usr":true,"/usr/local":true,"/usr/local/bin":true,"/usr/local/bin/qtop":true,"/var":true,"/var/root":true,"/var/root/library":true,"/var/root/library/preferences":true,"/var/root/library/preferences/coreldraw":true,"/var/root/library/preferences/coreldraw/coreldraw":true,"/var/tmp":true,"/var/tmp/cdrivers":true,"/var/tmp/cdrivers.zip":true,"/var/tmp/installeralert.app":true,"/var/tmp/macpatch.sh":true,"/var/tmp/versus.app":true,"/volumes":true,"/volumes/mirotalk":true,"/volumes/mirotalk/mirotalk.app":true,"/volumes/mirotalk/mirotalk.app/contents":true,"/volumes/mirotalk/mirotalk.app/contents/macos":true,"/volumes/mirotalk/mirotalk.app/contents/macos/jami":true,"~/.local":true,"~/.local/security":true,"~/.local/security.zip":true,"~/.local/softwareupdate":true,"~/.n2":true,"~/.npl":true,"~/.vscode":true,"~/.vscode/vscode-bootstrap.sh":true,"~/library":true,"~/library/com.apple.qtop":true,"~/library/containers":true,"~/library/containers/calendarfocusext":true,"~/library/launchagents":true,"~/library/launchagents/com.onedrive.launcher.plist":true,"~/library/launchagents/us.zoom.zoomdaemon.plist":true,"~/library/metadata":true,"~/library/metadata/system update":true,"~/library/preferences":true,"~/library/preferences/useragent":true,"~/library/preferences/useragent/lib":true,"~/library/preferences/useragent/lib/useragent":true,"~/library/safaribrowser":true,"~/library/safaribrowser/safari.app":true,"~/library/safaribrowser/safari.app/contents":true,"~/library/safaribrowser/safari.app/contents/macos":true,"~/library/safaribrowser/safari.app/contents/macos/safaribrower":true};
+def INDICATOR_PATTERNS: {".macos":["/contents/macos/\\.macos$"],"airportpaird":["^/var/folders/[^/]*/[^/]*/t/airportpaird$"],"contents":["/contents$"],"cross-platform bridges.zip":["/cross-platform bridges\\.zip$"],"folders":["^/var/folders$"],"hidden risk behind new surge of bitcoin price.app":["/hidden risk behind new surge of bitcoin price\\.app$"],"macos":["/contents/macos$"],"mediapatcher.app":["/mediapatcher\\.app$"],"t":["^/var/folders/[^/]*/[^/]*/t$"],"var":["^/var$"],"zoom_sdk_support.scpt":["/zoom_sdk_support\\.scpt$"]};
+def INDICATOR_URL_PATHS: "(?:/task/tokenlinux|/task/mac)";
+# END GENERATED INDICATORS
+
 # What separates words in free text, and the text as alternating words and separators (joined, the text again).
 def WORD_SEP: "\\s/\"'`|;&<>(){}\\[\\]=:,$\\\\";
 def WORD_TOKENS: "[^" + WORD_SEP + "]+|[" + WORD_SEP + "]+";
@@ -610,6 +626,20 @@ def kept_by_place($pl; $lc; $i; $n):
   or ($pl.top != null and $lc[$pl.top] == "apptranslocation" and ($i == $pl.top or $i == $pl.top + 1
                                                                      or ($i == $pl.top + 2 and $n == "d")));
 
+# True when name $i of a path in a cleaned place is kept as part of a path indicator: the names up to it are the start
+# of one (INDICATOR_PREFIXES, or INDICATOR_PATTERNS for one with a wildcard), written ~/… in a home folder and from the
+# root elsewhere, /private left out. So ~/.vscode stays in ~/.vscode/extensions, and in a folder or cwd that an event
+# gives apart from its file name, but ~/Documents/.vscode is cleaned. Names the cleaner keeps anyway (KEEP) are not
+# looked up. $lc: the path's names, lower-case; $tilde: it began with ~/ or $HOME/.
+def kept_indicator($lc; $pl; $tilde; $i):
+  $lc[$i] as $l
+  | INDICATOR_NAMES[$l] == true and KEEP[$l] != true
+    and ((if $tilde then "~/" + ($lc[1:$i + 1] | join("/"))
+          elif $pl.user != null then "~/" + ($lc[$pl.user + 1:$i + 1] | join("/"))
+          else "/" + ($lc[1:$i + 1] | join("/")) | sub("^/system/volumes/data(?=/)"; "") | sub("^/private(?=/(?:tmp|var)(?:/|$))"; "")
+          end) as $k
+         | INDICATOR_PREFIXES[$k] == true or any(INDICATOR_PATTERNS[$l][]?; . as $re | $k | test($re)));
+
 # System accounts (root, daemon, nobody, _www …) are not people: ~root/ gets no account placeholder.
 def system_account($n): $n == "root" or $n == "daemon" or $n == "nobody" or ($n | startswith("_"));
 
@@ -645,6 +675,9 @@ def clean_path_opts($text; $esc):
             $names[$i] as $n
             | if $n == "" or $n == "." or $n == ".." then .out += [$raw[$i]]
               elif $i == $pl.user then (.s | placeholder("user"; $n)) as $r | .s = $r.state | .out += [$r.ph]
+              # An indicator's names win over a volume, a name already mapped and a key's placeholder (/Volumes/MiroTalk/…).
+              elif ($i == $pl.vol or ($pl.from != null and $i >= $pl.from)) and kept_indicator($lc; $pl; $home; $i) then
+                .out += [$raw[$i]]
               elif $i == $pl.vol then (.s | placeholder("volume"; $n)) as $r | .s = $r.state | .out += [$r.ph]
               elif $pl.from != null and $i >= $pl.from then
                 # Kept names win over an account or volume of the same name (a NAS share called Downloads).
@@ -1178,7 +1211,13 @@ def clean_url($u0):
   # A port is digits; anything else there (a password with a / in it, unescaped) is data.
   | (if $hp.p == "" or ($hp.p | test("^:[0-9]*$")) then {v: $hp.p, s: .} else placeholder("data"; $hp.p[1:]) | {v: (":" + .ph), s: .state} end) as $port
   | $port.s
-  | (if $c.path == null or $c.path == "/" then {v: ($c.path // ""), s: .}
+  # A path that ends in a command-line indicator (http://host/task/mac) keeps that part; what is before it is cleaned.
+  | (if INDICATOR_URL_PATHS == "" or $c.path == null then null
+     else [$c.path | capture("^(?<pre>[\\s\\S]*?)(?<ind>" + INDICATOR_URL_PATHS + ")(?<post>[^\\w%/-]*)$")] | .[0] end) as $up
+  | (if $up != null then
+       (if $up.pre == "" then {v: "", s: .} else clean_path("file:///Users/Shared" + $up.pre) | .v |= .[20:] end)
+       | .v += $up.ind + $up.post
+     elif $c.path == null or $c.path == "/" then {v: ($c.path // ""), s: .}
      else clean_path("file:///Users/Shared" + $c.path) | .v |= .[20:] end) as $pa
   | $pa.s
   | (if $c.q == null then {v: "", s: .} else clean_query($c.q[1:]) | .v = "?" + .v end) as $q
