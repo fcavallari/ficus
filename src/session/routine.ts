@@ -16,12 +16,21 @@ const RISKY_NAMES = new Set([
 ]);
 
 /** Programs an attacker also uses: marking one routine hides every run of it, so the UI warns first. */
-export function isRiskyRoutine(img: Image): boolean {
+export function isRiskyRoutine(img: Pick<Image, 'path'>): boolean {
   if (img.path === null) return false;
   const name = basename(img.path);
   // The interpreters are the rules' own list (osascript, node, php, and versioned names such as python3.11).
   return SHELLS.has(img.path) || RISKY_NAMES.has(name) || INTERPRETER.test(name);
 }
+
+/** The program path in a programKey (everything after the second `|`), or null when the key names none. */
+export function keyPath(key: string): string | null {
+  const path = key.split('|').slice(2).join('|');
+  return path === '' || path === '-' ? null : path;
+}
+
+/** A routine mark as read from a file: isRiskyRoutine on the program its key names. */
+export const isRiskyKey = (key: string): boolean => isRiskyRoutine({ path: keyPath(key) });
 
 const PERSISTENCE_RULES = new Set(['persistence-item', 'persistence-plist']);
 

@@ -125,6 +125,63 @@ function keptValues(m: CaptureModel): Set<string> {
   return out;
 }
 
+/** Arguments as typed and as resolved against the working directory, that redaction removes: not short, not kept values. */
+function secretArgs(images: Image[], kept: Set<string>): string[] {
+  const out = new Set<string>();
+  for (const i of images) {
+    for (const typed of i.args?.slice(1) ?? []) {
+      for (const a of [typed, resolvePath(typed, i.cwd)]) {
+        if (a.length >= MIN_REDACTED && a !== REDACTED && !kept.has(a) && !kept.has(normPath(a))) out.add(a);
+      }
+    }
+  }
+  return [...out];
+}
+
+// Where another process's argument may start and end in evidence text: command lines join arguments with spaces, and
+// rules quote or bracket values. Anything else is a word that only contains the argument (`read` in `reads a pipe`).
+const STARTS_AFTER = /[\s"'`([{=:,]/;
+const ENDS_BEFORE = /[\s"'`)\]},;:.…]/;
+
+/**
+ * Every argument of every process in the capture that redaction removes, for evidence that quotes another process.
+ * A capture can hold hundreds of thousands, so they are indexed by their first characters, and only an argument that
+ * stands whole in the text (see STARTS_AFTER and ENDS_BEFORE) is replaced.
+ */
+class SecretIndex {
+  // An argument sits in the tier with the longest key no longer than itself, under its first `key` characters; long
+  // keys keep the buckets small where many arguments share a prefix (`/Users/name/...`).
+  private static readonly KEYS = [32, 16, 8, MIN_REDACTED];
+  private readonly tiers = SecretIndex.KEYS.map(() => new Map<string, string[]>());
+  constructor(m: CaptureModel, kept: Set<string>) {
+    for (const a of secretArgs([...m.processes.values()].flatMap(p => p.images), kept)) {
+      const t = SecretIndex.KEYS.findIndex(k => a.length >= k);
+      const key = a.slice(0, SecretIndex.KEYS[t]);
+      const bucket = this.tiers[t]!.get(key);
+      if (bucket) bucket.push(a); else this.tiers[t]!.set(key, [a]);
+    }
+  }
+
+  /** `text` with each whole argument replaced, the longest one where several start at the same place. */
+  redact(text: string): string {
+    let out = '';
+    let pos = 0;
+    while (pos < text.length) {
+      let hit = '';
+      if (pos === 0 || STARTS_AFTER.test(text[pos - 1]!)) {
+        SecretIndex.KEYS.forEach((k, t) => {
+          for (const a of this.tiers[t]!.get(text.slice(pos, pos + k)) ?? []) {
+            const end = pos + a.length;
+            if (a.length > hit.length && text.startsWith(a, pos) && (end === text.length || ENDS_BEFORE.test(text[end]!))) hit = a;
+          }
+        });
+      }
+      if (hit) { out += REDACTED; pos += hit.length; } else { out += text[pos]; pos++; }
+    }
+    return out;
+  }
+}
+
 function launchItem(m: CaptureModel, item: PersistenceItem): ReportLaunchItem {
   const who = registrant(m, item);
   return {
@@ -140,6 +197,7 @@ class CaptureRows {
   private readonly children: Map<ProcId | null, ProcId[]>;
   private readonly items: Map<string, PersistenceItem>;
   private kept: Set<string> | null = null;
+  private secrets: SecretIndex | null = null;
   constructor(readonly cap: LoadedCapture, private readonly redact: boolean) {
     this.m = cap.model;
     this.children = childrenIndex(this.m, 'original');
@@ -164,24 +222,24 @@ class CaptureRows {
   }
 
   /**
-   * A finding as the report shows it. Redacting, its evidence loses the command line it quotes: first the exact
+   * A finding as the report shows it. Redacting, its evidence loses every command line it quotes: first the exact
    * `cmdline` text of the finding's image (so a line the evidence limit cut short is matched as cut), then any other
-   * argument of the process, as typed or resolved against its working directory, that is not also a kept value.
+   * argument of the process, as typed or resolved against its working directory, that is not also a kept value, and
+   * last any such argument of another process where it stands whole: evidence also quotes a parent, a sibling or a
+   * writer (clickfix-paste-chain quotes the helper beside the reader, `openssl enc -d -pass pass:…` among them).
    */
   finding(f: Finding, p: Process | undefined): ReportFinding {
     const out = reportFinding(f);
-    if (!this.redact || !p) return out;
+    if (!this.redact) return out;
     let e = out.evidence;
-    const img = f.imgIndex !== null ? p.images[f.imgIndex] : undefined;
+    const img = p && f.imgIndex !== null ? p.images[f.imgIndex] : undefined;
     if (img?.args) e = e.split(cmdline(img)).join(cmdline({ ...img, args: redactArgv(img.args) }));
     this.kept ??= keptValues(this.m);
-    // An argument as typed, and as a rule may have resolved it against the working directory (osascript's script path).
-    const typed = p.images.flatMap(i => (i.args?.slice(1) ?? []).flatMap(a => [a, resolvePath(a, i.cwd)]));
-    const args = [...new Set(typed)]
-      .filter(a => a.length >= MIN_REDACTED && a !== REDACTED && !this.kept!.has(a) && !this.kept!.has(normPath(a)))
-      .sort((a, b) => b.length - a.length);
-    for (const a of args) e = e.split(a).join(REDACTED);
-    return { ...out, evidence: e };
+    // The process's own arguments wherever they occur, so one the evidence limit cut short is still removed.
+    const own = p ? secretArgs(p.images, this.kept).sort((a, b) => b.length - a.length) : [];
+    for (const a of own) e = e.split(a).join(REDACTED);
+    this.secrets ??= new SecretIndex(this.m, this.kept);
+    return { ...out, evidence: this.secrets.redact(e) };
   }
 
   launchItems(ids: (string | null)[]): ReportLaunchItem[] {

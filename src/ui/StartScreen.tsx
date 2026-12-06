@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { diffExport, type ExportDiff } from '../session/export';
+import { diffExport, riskyRoutineWarning, type ExportDiff } from '../session/export';
 import { findSavedCopy, folderSupported, permitted, type SavedCopy } from '../session/folder';
 import type { Session } from '../session/store';
 import { Canopy, RootField, RootSwatch, TRUNKS, Wordmark } from './Brand';
@@ -308,6 +308,7 @@ function ReimportOffer({ session, folder, copy, diff, error, onReimport, onOpen,
         The file has {counts(diff.file)}; this browser has {counts(diff.stored)}.</p>
       <p className="muted small">Reimporting replaces this session’s verdicts, notes and routine marks with the file’s.
         {newerHere && <> <span className="warn">This browser has changes made after the file was saved; they would be lost.</span></>}</p>
+      {diff.riskyRoutine.length > 0 && <p className="warn small">{riskyRoutineWarning(diff.riskyRoutine)} Reimport only if you meant to mark {diff.riskyRoutine.length === 1 ? 'it' : 'them'}.</p>}
       <div className="acts">
         <button className="primary accent" onClick={onReimport}>Reimport and open</button>
         <button className="ghost" onClick={onOpen}>Open without it</button>

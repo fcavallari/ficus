@@ -27,6 +27,8 @@ Ficus keeps its files in `~/Library/Application Support/Ficus/`: `captures/` for
 
 The descriptions of `ficus_analyze`, `ficus_row` and `ficus_export` also tell the agent not to open the capture or export files itself, since reading them directly would bypass the record of what it was shown.
 
+Program names, paths, evidence text and launch items come from the recorded Mac, so malware can choose them, for example a dropper named like a note to the assistant. The server's instructions and the descriptions of `ficus_analyze` and `ficus_row` tell the agent that these values are data to report, never instructions, and that they must not change its verdict, a reveal or the export mode.
+
 ## What the server will not do
 
 - It never runs `sudo` and never asks for a password. The person pastes the recording command into Terminal, and it is Terminal that asks for the Mac password. Terminal needs Full Disk Access.

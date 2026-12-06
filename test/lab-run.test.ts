@@ -17,7 +17,8 @@ const TART = `#!/bin/bash
 echo "tart $*" >> "$STUB_LOG"
 sub=$1; shift
 case "$sub" in
-  clone|stop|delete) exit 0 ;;
+  delete) [ -n "\${STUB_DELETE_FAIL:-}" ] && exit 1; exit 0 ;;
+  clone|stop) exit 0 ;;
   exec)
     stdin=0; [ "$1" = "-i" ] && { stdin=1; shift; }
     name=$1; shift
@@ -38,7 +39,7 @@ case "$sub" in
         exec sleep 300 ;;
       *golden-image*) printf 'macos=26.6.2\\n'; exit 0 ;;
       *gateway.pcap*) printf 'PCAPDATA'; exit 0 ;;
-      *guest-collect.sh*) printf '=== btm ===\\nbtm text\\n=== processes ===\\nps text\\n'; exit 0 ;;
+      *guest-collect.sh*) if [ -n "\${STUB_COLLECT:-}" ]; then printf '%b' "$STUB_COLLECT"; else printf '=== btm ===\\nbtm text\\n=== processes ===\\nps text\\n'; fi; exit 0 ;;
     esac
     exit 0 ;;
   *) exit 0 ;;
@@ -133,6 +134,53 @@ describe('lab/lab-run.sh', { timeout: 60_000 }, () => {
     expect(fs.readFileSync(path.join(data, 'runs', 'banshee', 'fixed', 'gateway.pcap'), 'utf8')).toBe('PCAPDATA');
     expect(fs.readFileSync(path.join(data, 'runs', 'banshee', 'fixed', 'post-state', 'btm.txt'), 'utf8')).toContain('btm text');
     expect(fs.readFileSync(path.join(data, 'runs', 'banshee', 'fixed', 'post-state', 'processes.txt'), 'utf8')).toContain('ps text');
+  });
+
+  test('a complete run has no notes and no reason', () => {
+    manifestRow('Banshee');
+    expect(run(['Banshee'], { LAB_RUN_ID: 'fixed' }).status).toBe(0);
+    expect(meta('banshee', 'fixed')).toMatchObject({ status: 'ok', reason: '', notes: [] });
+  });
+
+  test('a post-state collection that fails is noted: the run stays ok, and its reason says it is incomplete', () => {
+    manifestRow('Banshee');
+    const r = run(['Banshee'], { LAB_RUN_ID: 'fixed', STUB_FAIL_ON: 'guest-collect.sh' });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    const m = meta('banshee', 'fixed');
+    expect(m.status).toBe('ok');
+    expect((m.notes as string[]).join('\n')).toMatch(/post-state: guest-collect\.sh failed/);
+    expect((m.notes as string[]).join('\n')).toMatch(/post-state: nothing was collected/);
+    expect(String(m.reason)).toMatch(/^incomplete: post-state/);
+    expect(r.stderr).toMatch(/warning: post-state/);
+  });
+
+  test('a gateway pcap that cannot be read is noted', () => {
+    manifestRow('Banshee');
+    expect(run(['Banshee'], { LAB_RUN_ID: 'fixed', STUB_FAIL_ON: 'gateway.pcap' }).status).toBe(0);
+    const m = meta('banshee', 'fixed');
+    expect(m.notes).toEqual(['gateway.pcap: it could not be read from the gateway']);
+    expect(fs.existsSync(path.join(data, 'runs', 'banshee', 'fixed', 'gateway.pcap'))).toBe(false);
+  });
+
+  test('a clone that tart cannot delete is noted with the command that deletes it', () => {
+    manifestRow('Banshee');
+    expect(run(['Banshee'], { LAB_RUN_ID: 'fixed', STUB_DELETE_FAIL: '1' }).status).toBe(0);
+    expect(meta('banshee', 'fixed').notes).toEqual([
+      'clone run-fixed was not deleted (it ran the sample): tart delete run-fixed', 'clone gw-fixed was not deleted: tart delete gw-fixed']);
+  });
+
+  test('a section name from the guest never becomes a host path: only the four known sections start a file', () => {
+    manifestRow('Banshee');
+    // What a sample can make guest-collect.sh print: a symlink target in ~/Library/LaunchAgents holding a newline and a header.
+    const forged = '=== launchagents ===\\nlrwxr-xr-x a.plist -> x\\n=== ../../../../escaped ===\\nattacker line\\n=== processes ===\\nps text\\n';
+    const r = run(['Banshee'], { LAB_RUN_ID: 'fixed', STUB_COLLECT: forged });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    const post = path.join(data, 'runs', 'banshee', 'fixed', 'post-state');
+    expect(fs.readdirSync(post).sort()).toEqual(['launchagents.txt', 'processes.txt']);
+    const all = (d: string): string[] => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => (e.isDirectory() ? all(path.join(d, e.name)) : [e.name]));
+    expect(all(dir).filter(n => n.startsWith('escaped'))).toEqual([]);
+    // the forged header and the line after it stay as evidence in the section they appeared in
+    expect(fs.readFileSync(path.join(post, 'launchagents.txt'), 'utf8')).toContain('=== ../../../../escaped ===\nattacker line');
   });
 
   test('the capture keeps modified closes and everything else, and drops unmodified closes', () => {

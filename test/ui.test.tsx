@@ -973,6 +973,19 @@ test('confirm via keyboard persists verdict', async () => {
   expect(await osascriptId()).toBe('7006:9051');
 }, 60_000);
 
+test('holding c sets the verdict once: auto-repeated presses do not flip it back, while a held j keeps moving', async () => {
+  const { setVerdict } = renderTriage(await loadLab());
+  await user.click(screen.getByText(/display dialog/));
+  fireEvent.keyDown(window, { key: 'c' });
+  for (let i = 0; i < 4; i++) fireEvent.keyDown(window, { key: 'c', repeat: true });
+  await waitFor(() => { expect(setVerdict).toHaveBeenCalledTimes(1); });
+  expect(setVerdict).toHaveBeenCalledWith(await osascriptId(), 'confirmed', undefined);
+  const at = queueState().sel;
+  fireEvent.keyDown(window, { key: 'j' });
+  fireEvent.keyDown(window, { key: 'j', repeat: true });
+  expect(queueState().sel).toBe(at + 2);
+}, 60_000);
+
 test('long args truncate in queue row', async () => {
   renderTriage(await loadLab());
   const row = (await screen.findAllByRole('option'))[0]!;
@@ -2536,4 +2549,56 @@ test('the Timeline tab lays out the flagged lineage as lanes, replays moments an
   expect(lane).toHaveAttribute('aria-selected', 'true');
   const name = lane.getAttribute('aria-label')!.split(',')[0]!;
   expect(within(screen.getByRole('region', { name: 'Selected process' })).getByRole('heading', { level: 2 })).toHaveTextContent(name);
+});
+
+test('importing a file that marks a shell routine asks first, and imports nothing when declined', async () => {
+  const store = await openStore();
+  const s = await store.createSession('lab');
+  await store.addRoutine({ sessionId: s.id, programKey: 'com.apple.zsh|-|/bin/zsh', label: 'editor', added: 't' });
+  const text = JSON.stringify(await exportSession(store, s.id, { includeEnv: false }));
+  render(<SessionProvider store={store}><Probe /></SessionProvider>);
+  await waitFor(() => { expect(ctx).toBeDefined(); });
+  vi.mocked(window.confirm).mockReturnValueOnce(false);
+  let got: Awaited<ReturnType<SessionCtx['importSessionFile']>> | undefined;
+  await act(async () => { got = await ctx.importSessionFile(new File([text], 'lab.ficus-session.json')); });
+  expect(got).toBeNull();
+  expect(vi.mocked(window.confirm).mock.calls[0]![0]).toMatch(/“zsh” routine: a shell, interpreter or download tool/);
+  expect((await store.listSessions()).map(x => x.name)).toEqual(['lab']);
+  await act(async () => { got = await ctx.importSessionFile(new File([text], 'lab.ficus-session.json')); });
+  expect(got?.name).toBe('lab (imported)');
+});
+
+test('the reimport offer names a shell or download tool that the saved copy would newly mark routine', async () => {
+  const { s, store } = await savedCopyThatDiffers();
+  const file = { ...(await exportSession(store, s.id, { includeEnv: false })),
+    routine: [{ sessionId: s.id, programKey: 'com.apple.curl|-|/usr/bin/curl', label: 'updater', added: 't' }] };
+  const dir = fakeFolder('cases', { [saveFileName(s)]: { text: JSON.stringify(file), lastModified: Date.now() + 60_000 } });
+  folderBrowser(dir);
+  folderMemory.dir = dir;
+  render(<App />);
+  await user.click(await screen.findByRole('button', { name: 'lab' }));
+  const offer = await screen.findByRole('region', { name: 'Saved copy of lab' });
+  expect(offer).toHaveTextContent('The file marks “curl” routine');
+});
+
+test('leaving a session while a capture loads stops its worker, and no error is shown', async () => {
+  const { store } = await withSession();
+  const s2 = await store.createSession('other');
+  let signal: AbortSignal | undefined;
+  runLoadMock.mockImplementationOnce((_file, _onProgress, sig) => new Promise((_resolve, reject) => {
+    signal = sig;
+    sig?.addEventListener('abort', () => { reject(new DOMException('cancelled', 'AbortError')); });
+  }));
+  let loading: Promise<void> | undefined;
+  act(() => { loading = ctx.loadFiles([dropped('synthetic-lab-4.jsonl')]); });
+  await waitFor(() => { expect(signal).toBeDefined(); });
+  expect(signal!.aborted).toBe(false);
+  await act(async () => { await ctx.openSession(s2.id); });
+  expect(signal!.aborted).toBe(true);
+  await act(async () => { await loading; });
+  expect(ctx.loadError).toBeNull();
+  // The next session's loads get a fresh signal.
+  await act(async () => { await ctx.loadFiles([dropped('synthetic-lab.jsonl')]); });
+  expect(vi.mocked(runLoadMock).mock.calls.at(-1)![2]!.aborted).toBe(false);
+  expect(ctx.captures.size).toBe(1);
 });

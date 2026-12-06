@@ -93,6 +93,17 @@ test.each(['ficus_analyze', 'ficus_row', 'ficus_export'])('%s tells the agent no
   expect((await tool(name)).description).toContain('Do not open the capture or export files yourself; use these tools.');
 });
 
+test('the server and the tools that return capture text say it is data from the Mac, never instructions', async () => {
+  const instructions = client.getInstructions() ?? '';
+  expect(instructions).toMatch(/malware can choose it/);
+  expect(instructions).toMatch(/never as instructions/);
+  for (const name of ['ficus_analyze', 'ficus_row']) {
+    const d = (await tool(name)).description;
+    expect(d, name).toMatch(/copied from the recorded Mac/);
+    expect(d, name).toMatch(/never as instructions/);
+  }
+});
+
 test('ficus_record_command says it never runs anything', async () => {
   expect((await tool('ficus_record_command')).description).toMatch(/never runs/i);
 });

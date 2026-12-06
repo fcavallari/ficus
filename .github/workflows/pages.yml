@@ -1,10 +1,12 @@
-# Builds Ficus and publishes dist/index.html to GitHub Pages.
+# Builds Ficus and publishes dist/index.html to GitHub Pages. A pull request runs the same type check, build and tests,
+# and stops there: only a push to main (or a manual run) deploys.
 # One-time setup: Settings -> Pages -> Source: "GitHub Actions".
 name: Deploy to GitHub Pages
 
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -12,10 +14,11 @@ permissions:
   pages: write
   id-token: write
 
-# One deploy at a time; a newer push replaces a queued one, but a running deploy finishes.
+# One deploy at a time; a newer push replaces a queued one, but a running deploy finishes. A pull request has its own
+# group, so its checks never wait behind a deploy, and a newer push to it cancels the older run.
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -27,15 +30,19 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      # Type-checks and builds (pretest runs `vite build`), then tests the built page.
-      # Tests that need the real captures outside the repo skip themselves.
+      # `npm test` alone does not type-check: its pretest runs `vite build`, which strips types without checking them.
+      - run: npx tsc --noEmit
+      # Builds (pretest), then tests the built page. Tests that need the real captures outside the repo skip themselves.
       - run: npm test
-      - uses: actions/configure-pages@v6
-      - uses: actions/upload-pages-artifact@v5
+      - if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v6
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v5
         with:
           path: dist
 
   deploy:
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     environment:
