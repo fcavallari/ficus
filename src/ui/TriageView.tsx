@@ -114,7 +114,11 @@ export function TriageView() {
         : i < 0 ? (d === 1 ? 0 : rows.length - 1) : Math.min(rows.length - 1, Math.max(0, i + d));
       choose(rows[next]!.item);
     };
-    switch (triageAction(e.key)) {
+    const action = triageAction(e.key);
+    // A held key repeats: c, b and u toggle, so each repeat would flip the verdict again (and write it again). Only the
+    // first press counts; held arrows and j/k keep moving.
+    if (e.repeat && (action === 'confirm' || action === 'benign' || action === 'undo')) return;
+    switch (action) {
       case 'next': move(1); break;
       case 'prev': move(-1); break;
       case 'confirm': if (selKey !== null) void c.toggleVerdict(selKey, 'confirmed'); break;

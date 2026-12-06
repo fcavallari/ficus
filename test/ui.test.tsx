@@ -973,6 +973,19 @@ test('confirm via keyboard persists verdict', async () => {
   expect(await osascriptId()).toBe('7006:9051');
 }, 60_000);
 
+test('holding c sets the verdict once: auto-repeated presses do not flip it back, while a held j keeps moving', async () => {
+  const { setVerdict } = renderTriage(await loadLab());
+  await user.click(screen.getByText(/display dialog/));
+  fireEvent.keyDown(window, { key: 'c' });
+  for (let i = 0; i < 4; i++) fireEvent.keyDown(window, { key: 'c', repeat: true });
+  await waitFor(() => { expect(setVerdict).toHaveBeenCalledTimes(1); });
+  expect(setVerdict).toHaveBeenCalledWith(await osascriptId(), 'confirmed', undefined);
+  const at = queueState().sel;
+  fireEvent.keyDown(window, { key: 'j' });
+  fireEvent.keyDown(window, { key: 'j', repeat: true });
+  expect(queueState().sel).toBe(at + 2);
+}, 60_000);
+
 test('long args truncate in queue row', async () => {
   renderTriage(await loadLab());
   const row = (await screen.findAllByRole('option'))[0]!;
