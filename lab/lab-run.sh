@@ -109,19 +109,23 @@ EVENTS=$(lab_events)
 STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 STATUS=failed; REASON="the run did not finish"; EARLY=false; GUEST_MACOS=unknown
+NOTES=""   # what went missing while collecting or cleaning up, one per line: meta.json's notes
 CLONED_GUEST=0; CLONED_GW=0; NET_PID=""; ES_PID=""; GUEST_UP=0; COLLECTED=0
 
 log() { printf '==> %s\n' "$*" >&2; }
+note() { NOTES="${NOTES:+$NOTES$'\n'}$1"; log "warning: $1"; }
 
 write_meta() {
   local bytes=0
   [ -f "$CAPTURE" ] && bytes=$(wc -c < "$CAPTURE" | tr -d ' ')
   jq -n --arg run_id "$RUN_ID" --arg family "$NAME" --arg sha "$SAMPLE_SHA" --arg source "$SOURCE" --arg image "$GUEST_IMAGE" --arg macos "$GUEST_MACOS" \
     --arg events "$EVENTS" --arg recipe "$RECIPE" --argjson window "$WINDOW" --arg started "$STARTED" \
-    --arg ended "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg status "$STATUS" --arg reason "$REASON" --argjson early "$EARLY" --argjson bytes "$bytes" '
+    --arg ended "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg status "$STATUS" --arg reason "$REASON" --argjson early "$EARLY" --argjson bytes "$bytes" \
+    --arg notes "$NOTES" '
     { run_id: $run_id, family: $family, sample_sha256: $sha, source: $source, guest_image: $image, guest_macos: $macos,
       eslogger_events: ($events | split(" ")), network_mode: "fake-internet", recipe: $recipe, window_s: $window,
-      started_utc: $started, ended_utc: $ended, status: $status, reason: $reason, eslogger_exited_early: $early, capture_bytes: $bytes }' \
+      started_utc: $started, ended_utc: $ended, status: $status, reason: $reason, eslogger_exited_early: $early, capture_bytes: $bytes,
+      notes: (if $notes == "" then [] else $notes | split("\n") end) }' \
     > "$RUN_DIR/meta.json.tmp" && mv "$RUN_DIR/meta.json.tmp" "$RUN_DIR/meta.json"
 }
 
@@ -141,6 +145,7 @@ stop_stream() {
 }
 
 # Post-state from the guest and the pcap from the gateway: after eslogger has stopped, so collecting does not enter the capture.
+# The clones are deleted right after, so whatever fails here is noted in meta.json: the evidence cannot be fetched later.
 # The guest's output is the sample's to forge (ls prints a symlink's target raw, newlines included), so only the four section
 # names guest-collect.sh prints start a file. Any other `=== x ===` line stays as text in the current section: a name from
 # the guest never becomes a host path.
@@ -149,12 +154,19 @@ collect_outputs() {
   COLLECTED=1
   if [ "$GUEST_UP" = 1 ]; then
     mkdir -p "$RUN_DIR/post-state"
-    "$TART" exec -i "$GUEST" /bin/sh -c 'cat > /tmp/guest-collect.sh' < "$HERE/guest-collect.sh" >/dev/null 2>&1
+    "$TART" exec -i "$GUEST" /bin/sh -c 'cat > /tmp/guest-collect.sh' < "$HERE/guest-collect.sh" >/dev/null 2>&1 ||
+      note "post-state: guest-collect.sh could not be copied into the guest"
     "$TART" exec "$GUEST" /bin/sh -c 'sudo bash /tmp/guest-collect.sh' 2>/dev/null |
       awk -v dir="$RUN_DIR/post-state" '/^=== (btm|launchagents|crontabs|processes) ===$/ { file = dir "/" $2 ".txt"; next } file != "" { print > file }'
+    local st=${PIPESTATUS[0]}
+    [ "$st" = 0 ] || note "post-state: guest-collect.sh failed in the guest (exit $st)"
+    [ -n "$(find "$RUN_DIR/post-state" -name '*.txt' -size +0 2>/dev/null)" ] || note "post-state: nothing was collected"
   fi
   if [ "$CLONED_GW" = 1 ] && [ -n "$NET_PID" ] && kill -0 "$NET_PID" 2>/dev/null; then
-    "$TART" exec "$GW" /bin/sh -c 'sudo cat /var/lib/lab/gateway.pcap' > "$RUN_DIR/gateway.pcap" 2>/dev/null || rm -f "$RUN_DIR/gateway.pcap"
+    "$TART" exec "$GW" /bin/sh -c 'sudo cat /var/lib/lab/gateway.pcap' > "$RUN_DIR/gateway.pcap" 2>/dev/null ||
+      { rm -f "$RUN_DIR/gateway.pcap"; note "gateway.pcap: it could not be read from the gateway"; }
+  elif [ "$CLONED_GW" = 1 ]; then
+    note "gateway.pcap: the gateway's launcher had stopped, so the pcap was not read"
   fi
 }
 
@@ -170,9 +182,12 @@ cleanup() {
   fi
   [ -z "$NET_PID" ] || wait "$NET_PID" 2>/dev/null
   if [ "$KEEP" = 0 ]; then
-    [ "$CLONED_GUEST" = 0 ] || "$TART" delete "$GUEST" >/dev/null 2>&1
-    [ "$CLONED_GW" = 0 ] || "$TART" delete "$GW" >/dev/null 2>&1
+    # A clone that held a live sample must not linger unnoticed.
+    [ "$CLONED_GUEST" = 0 ] || "$TART" delete "$GUEST" >/dev/null 2>&1 || note "clone $GUEST was not deleted (it ran the sample): tart delete $GUEST"
+    [ "$CLONED_GW" = 0 ] || "$TART" delete "$GW" >/dev/null 2>&1 || note "clone $GW was not deleted: tart delete $GW"
   fi
+  # A run that finished with something missing stays ok (the capture is good), and says what is missing in its reason.
+  if [ "$STATUS" = ok ] && [ -n "$NOTES" ]; then REASON="${REASON:+$REASON; }incomplete: ${NOTES//$'\n'/; }"; fi
   write_meta
   log "run folder: $RUN_DIR (status: $STATUS)"
   [ "$STATUS" = ok ] || exit 1

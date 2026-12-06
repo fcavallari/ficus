@@ -17,7 +17,8 @@ const TART = `#!/bin/bash
 echo "tart $*" >> "$STUB_LOG"
 sub=$1; shift
 case "$sub" in
-  clone|stop|delete) exit 0 ;;
+  delete) [ -n "\${STUB_DELETE_FAIL:-}" ] && exit 1; exit 0 ;;
+  clone|stop) exit 0 ;;
   exec)
     stdin=0; [ "$1" = "-i" ] && { stdin=1; shift; }
     name=$1; shift
@@ -133,6 +134,39 @@ describe('lab/lab-run.sh', { timeout: 60_000 }, () => {
     expect(fs.readFileSync(path.join(data, 'runs', 'banshee', 'fixed', 'gateway.pcap'), 'utf8')).toBe('PCAPDATA');
     expect(fs.readFileSync(path.join(data, 'runs', 'banshee', 'fixed', 'post-state', 'btm.txt'), 'utf8')).toContain('btm text');
     expect(fs.readFileSync(path.join(data, 'runs', 'banshee', 'fixed', 'post-state', 'processes.txt'), 'utf8')).toContain('ps text');
+  });
+
+  test('a complete run has no notes and no reason', () => {
+    manifestRow('Banshee');
+    expect(run(['Banshee'], { LAB_RUN_ID: 'fixed' }).status).toBe(0);
+    expect(meta('banshee', 'fixed')).toMatchObject({ status: 'ok', reason: '', notes: [] });
+  });
+
+  test('a post-state collection that fails is noted: the run stays ok, and its reason says it is incomplete', () => {
+    manifestRow('Banshee');
+    const r = run(['Banshee'], { LAB_RUN_ID: 'fixed', STUB_FAIL_ON: 'guest-collect.sh' });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    const m = meta('banshee', 'fixed');
+    expect(m.status).toBe('ok');
+    expect((m.notes as string[]).join('\n')).toMatch(/post-state: guest-collect\.sh failed/);
+    expect((m.notes as string[]).join('\n')).toMatch(/post-state: nothing was collected/);
+    expect(String(m.reason)).toMatch(/^incomplete: post-state/);
+    expect(r.stderr).toMatch(/warning: post-state/);
+  });
+
+  test('a gateway pcap that cannot be read is noted', () => {
+    manifestRow('Banshee');
+    expect(run(['Banshee'], { LAB_RUN_ID: 'fixed', STUB_FAIL_ON: 'gateway.pcap' }).status).toBe(0);
+    const m = meta('banshee', 'fixed');
+    expect(m.notes).toEqual(['gateway.pcap: it could not be read from the gateway']);
+    expect(fs.existsSync(path.join(data, 'runs', 'banshee', 'fixed', 'gateway.pcap'))).toBe(false);
+  });
+
+  test('a clone that tart cannot delete is noted with the command that deletes it', () => {
+    manifestRow('Banshee');
+    expect(run(['Banshee'], { LAB_RUN_ID: 'fixed', STUB_DELETE_FAIL: '1' }).status).toBe(0);
+    expect(meta('banshee', 'fixed').notes).toEqual([
+      'clone run-fixed was not deleted (it ran the sample): tart delete run-fixed', 'clone gw-fixed was not deleted: tart delete gw-fixed']);
   });
 
   test('a section name from the guest never becomes a host path: only the four known sections start a file', () => {
