@@ -38,7 +38,7 @@ case "$sub" in
         exec sleep 300 ;;
       *golden-image*) printf 'macos=26.6.2\\n'; exit 0 ;;
       *gateway.pcap*) printf 'PCAPDATA'; exit 0 ;;
-      *guest-collect.sh*) printf '=== btm ===\\nbtm text\\n=== processes ===\\nps text\\n'; exit 0 ;;
+      *guest-collect.sh*) if [ -n "\${STUB_COLLECT:-}" ]; then printf '%b' "$STUB_COLLECT"; else printf '=== btm ===\\nbtm text\\n=== processes ===\\nps text\\n'; fi; exit 0 ;;
     esac
     exit 0 ;;
   *) exit 0 ;;
@@ -133,6 +133,20 @@ describe('lab/lab-run.sh', { timeout: 60_000 }, () => {
     expect(fs.readFileSync(path.join(data, 'runs', 'banshee', 'fixed', 'gateway.pcap'), 'utf8')).toBe('PCAPDATA');
     expect(fs.readFileSync(path.join(data, 'runs', 'banshee', 'fixed', 'post-state', 'btm.txt'), 'utf8')).toContain('btm text');
     expect(fs.readFileSync(path.join(data, 'runs', 'banshee', 'fixed', 'post-state', 'processes.txt'), 'utf8')).toContain('ps text');
+  });
+
+  test('a section name from the guest never becomes a host path: only the four known sections start a file', () => {
+    manifestRow('Banshee');
+    // What a sample can make guest-collect.sh print: a symlink target in ~/Library/LaunchAgents holding a newline and a header.
+    const forged = '=== launchagents ===\\nlrwxr-xr-x a.plist -> x\\n=== ../../../../escaped ===\\nattacker line\\n=== processes ===\\nps text\\n';
+    const r = run(['Banshee'], { LAB_RUN_ID: 'fixed', STUB_COLLECT: forged });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    const post = path.join(data, 'runs', 'banshee', 'fixed', 'post-state');
+    expect(fs.readdirSync(post).sort()).toEqual(['launchagents.txt', 'processes.txt']);
+    const all = (d: string): string[] => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => (e.isDirectory() ? all(path.join(d, e.name)) : [e.name]));
+    expect(all(dir).filter(n => n.startsWith('escaped'))).toEqual([]);
+    // the forged header and the line after it stay as evidence in the section they appeared in
+    expect(fs.readFileSync(path.join(post, 'launchagents.txt'), 'utf8')).toContain('=== ../../../../escaped ===\nattacker line');
   });
 
   test('the capture keeps modified closes and everything else, and drops unmodified closes', () => {

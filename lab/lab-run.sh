@@ -141,6 +141,9 @@ stop_stream() {
 }
 
 # Post-state from the guest and the pcap from the gateway: after eslogger has stopped, so collecting does not enter the capture.
+# The guest's output is the sample's to forge (ls prints a symlink's target raw, newlines included), so only the four section
+# names guest-collect.sh prints start a file. Any other `=== x ===` line stays as text in the current section: a name from
+# the guest never becomes a host path.
 collect_outputs() {
   [ "$COLLECTED" = 0 ] || return 0
   COLLECTED=1
@@ -148,7 +151,7 @@ collect_outputs() {
     mkdir -p "$RUN_DIR/post-state"
     "$TART" exec -i "$GUEST" /bin/sh -c 'cat > /tmp/guest-collect.sh' < "$HERE/guest-collect.sh" >/dev/null 2>&1
     "$TART" exec "$GUEST" /bin/sh -c 'sudo bash /tmp/guest-collect.sh' 2>/dev/null |
-      awk -v dir="$RUN_DIR/post-state" '/^=== .* ===$/ { name = $2; file = dir "/" name ".txt"; next } name != "" { print > file }'
+      awk -v dir="$RUN_DIR/post-state" '/^=== (btm|launchagents|crontabs|processes) ===$/ { file = dir "/" $2 ".txt"; next } file != "" { print > file }'
   fi
   if [ "$CLONED_GW" = 1 ] && [ -n "$NET_PID" ] && kill -0 "$NET_PID" 2>/dev/null; then
     "$TART" exec "$GW" /bin/sh -c 'sudo cat /var/lib/lab/gateway.pcap' > "$RUN_DIR/gateway.pcap" 2>/dev/null || rm -f "$RUN_DIR/gateway.pcap"
