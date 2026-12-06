@@ -9,6 +9,7 @@ import { coverage } from '../src/ui/triage-model';
 import { readLines } from './fixtures';
 import { procByPid, queued } from './helpers';
 import { GEN, input, lab, strings, verdict } from './report-fixture';
+import { apple, capture, proc } from './synth';
 
 const build = (over: Parameters<typeof input>[0] = {}, redactArgs = false): Report =>
   buildReport(input(over), { redactArgs, generated: GEN });
@@ -281,4 +282,23 @@ test('redaction hides a script path worked out from a relative argument', () => 
     const r = buildReport(input({ loaded: new Map([['fp', cap]]) }), { redactArgs: true, generated: GEN });
     expect(holds(r, leaf, ['ruleId', 'title', 'explanation', 'note']), arg).toBe(false);
   }
+});
+
+test('redaction also removes the arguments of another process that a finding quotes', () => {
+  // clickfix-paste-chain quotes the helper beside the reader; here the helper's password is on its command line.
+  const at = (sec: number): string => new Date(Date.UTC(2026, 10, 12) + sec * 1000).toISOString();
+  const parent = proc('100:1', [apple('/bin/zsh', ['zsh'], { seq: 1 })]);
+  const helper = apple('/usr/bin/openssl', ['openssl', 'enc', '-d', '-aes-256-cbc', '-pass', 'pass:S3cretPw'], { time: at(10), seq: 2 });
+  const reader = apple('/bin/bash', ['bash'], { time: at(11), seq: 3, stdinIsPipe: true });
+  // An unrelated process whose argument is an everyday word of the evidence text.
+  const other = apple('/usr/bin/defaults', ['defaults', 'read', 'a'], { time: at(30), seq: 4 });
+  const model = capture([parent, proc('201:1', [helper], { originalParent: parent.id }), proc('202:1', [reader], { originalParent: parent.id }),
+    proc('203:1', [other], { originalParent: parent.id })]);
+  const over = { loaded: new Map([['fp', lab('fp', model)]]) };
+  const chainOf = (r: Report) => rows(r).flatMap(x => x.findings).find(f => f.ruleId === 'clickfix-paste-chain')!;
+  expect(chainOf(build(over)).evidence).toContain('pass:S3cretPw');
+  const redacted = build(over, true);
+  expect(holds(redacted, 'S3cretPw')).toBe(false);
+  // Only an argument that stands whole is replaced: `read` stays inside `reads a pipe`.
+  expect(chainOf(redacted).evidence).toBe('bash reads a pipe within 3 s of openssl [redacted] -d [redacted] [redacted] [redacted]');
 });
