@@ -2567,3 +2567,25 @@ test('the reimport offer names a shell or download tool that the saved copy woul
   const offer = await screen.findByRole('region', { name: 'Saved copy of lab' });
   expect(offer).toHaveTextContent('The file marks “curl” routine');
 });
+
+test('leaving a session while a capture loads stops its worker, and no error is shown', async () => {
+  const { store } = await withSession();
+  const s2 = await store.createSession('other');
+  let signal: AbortSignal | undefined;
+  runLoadMock.mockImplementationOnce((_file, _onProgress, sig) => new Promise((_resolve, reject) => {
+    signal = sig;
+    sig?.addEventListener('abort', () => { reject(new DOMException('cancelled', 'AbortError')); });
+  }));
+  let loading: Promise<void> | undefined;
+  act(() => { loading = ctx.loadFiles([dropped('synthetic-lab-4.jsonl')]); });
+  await waitFor(() => { expect(signal).toBeDefined(); });
+  expect(signal!.aborted).toBe(false);
+  await act(async () => { await ctx.openSession(s2.id); });
+  expect(signal!.aborted).toBe(true);
+  await act(async () => { await loading; });
+  expect(ctx.loadError).toBeNull();
+  // The next session's loads get a fresh signal.
+  await act(async () => { await ctx.loadFiles([dropped('synthetic-lab.jsonl')]); });
+  expect(vi.mocked(runLoadMock).mock.calls.at(-1)![2]!.aborted).toBe(false);
+  expect(ctx.captures.size).toBe(1);
+});

@@ -181,6 +181,10 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   const openToken = useRef(0);
   /** Bumped whenever the open session changes: work started under an older value must not touch state or the store. */
   const gen = useRef(0);
+  /** Aborted (and replaced) with each bump of `gen`: stops the workers still parsing for the session that was left. */
+  const loadAbort = useRef(new AbortController());
+  const cancelLoads = useCallback(() => { loadAbort.current.abort(); loadAbort.current = new AbortController(); }, []);
+  useEffect(() => () => { loadAbort.current.abort(); }, []);
   /** Session verdicts, updated synchronously so two calls in one tick see each other. */
   const verdictRef = useRef<Verdict[]>([]);
   const queue = useRef<Promise<void>>(Promise.resolve());
@@ -247,6 +251,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     sessionId.current = null;
     openToken.current++;
     gen.current++;
+    cancelLoads();
     queue.current = Promise.resolve();
     writes.current = Promise.resolve();
     verdictRef.current = [];
@@ -255,7 +260,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     setAllVerdicts([]); setRoutine([]); setCaptureFiles(new Map()); setSelected(null); setSelectedItem(null); setFocus(null); setTriageFilters(DEFAULT_FILTERS); setProgress(null); setLoadError(null);
     setTriageOrigin(null); setLastVerdict(null);
     void refreshSessions();
-  }, [refreshSessions]);
+  }, [refreshSessions, cancelLoads]);
 
   const openSession = useCallback(async (id: string) => {
     const token = ++openToken.current;
@@ -267,7 +272,8 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       [recs, vs, rs] = await Promise.all([store.listCaptures(id), store.listVerdicts(id), store.listRoutine(id)]);
     } catch (e) { report('Could not open the session', e); return; }
     if (token !== openToken.current) return;
-    gen.current++;   // loads still running for the previous session are now stale
+    gen.current++;   // loads still running for the previous session are now stale: stop their workers
+    cancelLoads();
     queue.current = Promise.resolve();   // …and the new session's loads must not wait for them
     writes.current = Promise.resolve();
     sessionId.current = id;
@@ -280,7 +286,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     }
     setCaptures(new Map()); setActiveFp(null); setView('triage'); setSelected(null); setSelectedItem(null); setFocus(null); setTriageFilters(DEFAULT_FILTERS); setProgress(null); setLoadError(null);
     setTriageOrigin(null); setLastVerdict(null);
-  }, [store, report]);
+  }, [store, report, cancelLoads]);
 
   const renameSession = useCallback(async (id: string, name: string) => {
     try { await store.renameSession(id, name); } catch (e) { report('Could not rename the session', e); return; }
@@ -311,10 +317,10 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   }, [store, refreshSessions]);
 
   /** `g` is the session generation the load started under; every state or store write re-checks it. */
-  const loadOne = useCallback(async (sid: string, g: number, file: File, handle: CaptureFileHandle | null): Promise<void> => {
+  const loadOne = useCallback(async (sid: string, g: number, signal: AbortSignal, file: File, handle: CaptureFileHandle | null): Promise<void> => {
     const live = () => gen.current === g;
     setProgress({ fileName: file.name, bytes: 0, total: file.size });
-    const cap = await runLoad(file, (bytes, total) => { if (live()) setProgress({ fileName: file.name, bytes, total }); });
+    const cap = await runLoad(file, (bytes, total) => { if (live()) setProgress({ fileName: file.name, bytes, total }); }, signal);
     if (!live()) return;   // the user left the session while it was loading: drop the result
     const rec: CaptureRec = {
       sessionId: sid, fingerprint: cap.fingerprint, fileName: cap.fileName || file.name, size: cap.size,
@@ -343,6 +349,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     const sid = sessionId.current;
     if (!sid || files.length === 0) return Promise.resolve();
     const g = gen.current;
+    const signal = loadAbort.current.signal;   // replaced whenever the generation moves on
     // Serialised: a drop while another file is still parsing waits its turn. A run queued under an older
     // generation does nothing when its turn comes.
     const run = async () => {
@@ -351,7 +358,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       setLoadError(null);
       for (const [i, file] of files.entries()) {
         if (gen.current !== g) return;
-        try { await loadOne(sid, g, file, handles?.[i] ?? null); }
+        try { await loadOne(sid, g, signal, file, handles?.[i] ?? null); }
         catch (e) { errors.push(files.length > 1 ? `${file.name}: ${message(e)}` : message(e)); }
       }
       if (gen.current === g) { setProgress(null); setLoadError(errors.length ? errors.join('\n') : null); }
