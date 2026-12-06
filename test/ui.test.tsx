@@ -2537,3 +2537,33 @@ test('the Timeline tab lays out the flagged lineage as lanes, replays moments an
   const name = lane.getAttribute('aria-label')!.split(',')[0]!;
   expect(within(screen.getByRole('region', { name: 'Selected process' })).getByRole('heading', { level: 2 })).toHaveTextContent(name);
 });
+
+test('importing a file that marks a shell routine asks first, and imports nothing when declined', async () => {
+  const store = await openStore();
+  const s = await store.createSession('lab');
+  await store.addRoutine({ sessionId: s.id, programKey: 'com.apple.zsh|-|/bin/zsh', label: 'editor', added: 't' });
+  const text = JSON.stringify(await exportSession(store, s.id, { includeEnv: false }));
+  render(<SessionProvider store={store}><Probe /></SessionProvider>);
+  await waitFor(() => { expect(ctx).toBeDefined(); });
+  vi.mocked(window.confirm).mockReturnValueOnce(false);
+  let got: Awaited<ReturnType<SessionCtx['importSessionFile']>> | undefined;
+  await act(async () => { got = await ctx.importSessionFile(new File([text], 'lab.ficus-session.json')); });
+  expect(got).toBeNull();
+  expect(vi.mocked(window.confirm).mock.calls[0]![0]).toMatch(/“zsh” routine: a shell, interpreter or download tool/);
+  expect((await store.listSessions()).map(x => x.name)).toEqual(['lab']);
+  await act(async () => { got = await ctx.importSessionFile(new File([text], 'lab.ficus-session.json')); });
+  expect(got?.name).toBe('lab (imported)');
+});
+
+test('the reimport offer names a shell or download tool that the saved copy would newly mark routine', async () => {
+  const { s, store } = await savedCopyThatDiffers();
+  const file = { ...(await exportSession(store, s.id, { includeEnv: false })),
+    routine: [{ sessionId: s.id, programKey: 'com.apple.curl|-|/usr/bin/curl', label: 'updater', added: 't' }] };
+  const dir = fakeFolder('cases', { [saveFileName(s)]: { text: JSON.stringify(file), lastModified: Date.now() + 60_000 } });
+  folderBrowser(dir);
+  folderMemory.dir = dir;
+  render(<App />);
+  await user.click(await screen.findByRole('button', { name: 'lab' }));
+  const offer = await screen.findByRole('region', { name: 'Saved copy of lab' });
+  expect(offer).toHaveTextContent('The file marks “curl” routine');
+});

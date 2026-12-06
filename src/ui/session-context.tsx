@@ -7,7 +7,7 @@ import { basename, latestImage, persistenceItem } from '../model/util';
 import { SEVERITY_RANK, type Severity } from '../rules/rules';
 import type { QueueItem } from '../rules/engine';
 import { queueItemFor } from '../rules/group';
-import { importSession, parseExport, reimportSession, type SessionExport } from '../session/export';
+import { importSession, parseExport, reimportSession, riskyRoutine, riskyRoutineWarning, type SessionExport } from '../session/export';
 import { forgetCaptureFiles, handlesSupported, rememberCaptureFile, rememberedCaptureFiles, reopenCaptureFile, type CaptureFileHandle } from '../session/capture-files';
 import { folderSupported, pickFolder, rememberedFolder, rememberFolder, type DirHandle } from '../session/folder';
 import { evictLru, MAX_LOADED_BYTES, touch } from '../session/lru';
@@ -41,7 +41,8 @@ export interface SessionCtx {
   renameSession(id: string, name: string): Promise<void>;
   deleteSession(id: string): Promise<void>;
   /** Parses a session export file and imports it as a NEW session. Rejects with a readable message. */
-  importSessionFile(file: File): Promise<Session>;
+  /** Null when the file marks a risky program routine and the person declined. */
+  importSessionFile(file: File): Promise<Session | null>;
   /** Swaps session `id`'s captures, verdicts, notes and routine marks for the file's; it keeps its name. Rejects with a readable message. */
   reimportSession(id: string, data: SessionExport): Promise<void>;
   /** The folder Save session writes into and opening a session looks in. Null until one is chosen, and where the browser cannot. */
@@ -295,7 +296,11 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   }, [store, closeSession, refreshSessions, report]);
 
   const importSessionFile = useCallback(async (file: File) => {
-    const s = await importSession(store, parseExport(await file.text()));
+    const data = parseExport(await file.text());
+    // The same question addRoutine asks before marking one of these by hand.
+    const risky = riskyRoutine(data);
+    if (risky.length > 0 && !window.confirm(`${riskyRoutineWarning(risky)} Import it anyway?`)) return null;
+    const s = await importSession(store, data);
     await refreshSessions();
     return s;
   }, [store, refreshSessions]);

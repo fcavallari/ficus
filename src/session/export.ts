@@ -1,6 +1,8 @@
 import type { LoadedCapture } from '../ingest/load';
 import { ancestry, displayName } from '../model/relations';
 import type { FileOp, Image } from '../model/types';
+import { basename } from '../model/util';
+import { isRiskyKey, keyPath, NO_IDENTITY } from './routine';
 import type { CaptureRec, RoutineRec, Session, Store, Verdict, VerdictSnapshot } from './store';
 
 export type ExportImage = Omit<Image, 'env'> & { env?: string[] | null };
@@ -99,11 +101,33 @@ function validateExport(data: unknown): asserts data is SessionExport {
   rows(data, 'routine', ['programKey', 'label', 'added']);
 }
 
+/**
+ * The routine marks of a file that import keeps. A mark with no program identity is dropped: the app never makes one
+ * (it would hide every row whose program has no identity), so only an edited file can hold it.
+ */
+const importedRoutine = (data: SessionExport): RoutineRec[] => data.routine.filter(r => r.programKey !== NO_IDENTITY);
+
+/**
+ * The programs that a file's routine marks name and that attackers also use (shells, interpreters, download tools),
+ * less those `stored` already marks: the same marks the app asks about before marking one by hand. Named from the key,
+ * not from the file's label, which is free text.
+ */
+export function riskyRoutine(data: SessionExport, stored: RoutineRec[] = []): string[] {
+  const have = new Set(stored.map(r => r.programKey));
+  const names = importedRoutine(data).filter(r => !have.has(r.programKey) && isRiskyKey(r.programKey)).map(r => basename(keyPath(r.programKey)));
+  return [...new Set(names)].sort();
+}
+
+/** What to ask before importing routine marks for `names` (from riskyRoutine). */
+export const riskyRoutineWarning = (names: string[]): string =>
+  `The file marks ${names.map(n => `“${n}”`).join(', ')} routine: ${names.length === 1 ? 'a shell, interpreter or download tool' : 'shells, interpreters or download tools'} ` +
+  'that attackers also use. A routine mark hides every run of it, in every capture of this session.';
+
 /** Always creates a new session; the export's own id is never reused. Details are informational and not stored.
  *  The whole payload is validated first and written in one transaction, so a bad file imports nothing. */
 export async function importSession(store: Store, data: SessionExport): Promise<Session> {
   validateExport(data);
-  return store.importAll(`${data.session.name} (imported)`, data.captures, data.verdicts, data.routine);
+  return store.importAll(`${data.session.name} (imported)`, data.captures, data.verdicts, importedRoutine(data));
 }
 
 /**
@@ -112,7 +136,7 @@ export async function importSession(store: Store, data: SessionExport): Promise<
  */
 export async function reimportSession(store: Store, sessionId: string, data: SessionExport): Promise<void> {
   validateExport(data);
-  await store.replaceAll(sessionId, data.captures, data.verdicts, data.routine);
+  await store.replaceAll(sessionId, data.captures, data.verdicts, importedRoutine(data));
 }
 
 /** The parsed export in `text`, or a readable error. Writes nothing. */
@@ -140,8 +164,11 @@ export const LEGACY_SAVE_SUFFIX = '.gameleira-session.json';
 /** What Save session calls the file: `<name>.<id hash>.ficus-session.json`. */
 export const saveFileName = (s: Pick<Session, 'id' | 'name'>): string => `${slug(s.name)}.${idHash(s.id)}${SAVE_SUFFIX}`;
 
-/** What reimporting would change, as counts and a yes/no: the file against what the browser holds for the session. */
-export interface ExportDiff { same: boolean; file: DiffSide; stored: DiffSide }
+/**
+ * What reimporting would change, as counts and a yes/no: the file against what the browser holds for the session.
+ * `riskyRoutine`: the programs attackers also use that the file would newly mark routine (see riskyRoutine).
+ */
+export interface ExportDiff { same: boolean; file: DiffSide; stored: DiffSide; riskyRoutine: string[] }
 /** `reviewed`: verdicts that are confirmed or benign. */
 export interface DiffSide { reviewed: number; routine: number }
 
@@ -157,9 +184,11 @@ export function diffExport(data: SessionExport, captures: CaptureRec[], verdicts
     rs.map(r => r.programKey).sort(),
   ]);
   const side = (vs: Verdict[], rs: RoutineRec[]): DiffSide => ({ reviewed: vs.filter(v => v.status !== 'unreviewed').length, routine: rs.length });
+  const fileRoutine = importedRoutine(data);
   return {
-    same: key(data.captures, data.verdicts, data.routine) === key(captures, verdicts, routine),
-    file: side(data.verdicts, data.routine),
+    same: key(data.captures, data.verdicts, fileRoutine) === key(captures, verdicts, routine),
+    file: side(data.verdicts, fileRoutine),
     stored: side(verdicts, routine),
+    riskyRoutine: riskyRoutine(data, routine),
   };
 }

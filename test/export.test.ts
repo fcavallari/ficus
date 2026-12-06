@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, expect, test } from 'vitest';
 import type { LoadedCapture } from '../src/ingest/load';
-import { diffExport, exportSession, idHash, importSession, parseExport, reimportSession, saveFileName } from '../src/session/export';
+import { diffExport, exportSession, idHash, importSession, parseExport, reimportSession, riskyRoutine, saveFileName } from '../src/session/export';
 import { openStore, type Session, type Store } from '../src/session/store';
 import { procByPid, queued } from './helpers';
 
@@ -229,4 +229,23 @@ test('parseExport reads a saved file and rejects anything else', async () => {
   expect(parseExport(JSON.stringify(out)).session.id).toBe(s.id);
   expect(() => parseExport('{')).toThrow('Not a JSON file');
   expect(() => parseExport('{"format":"x"}')).toThrow(/not a Ficus session export/);
+});
+
+test('import drops a routine mark with no program identity, which the app never makes', async () => {
+  const out = await exportSession(store, s.id, { includeEnv: false });
+  const file = { ...out, routine: [...out.routine, { sessionId: s.id, programKey: '-|-|-', label: 'all', added: 't' }] };
+  const s2 = await importSession(store, file);
+  expect((await store.listRoutine(s2.id)).map(r => r.programKey)).toEqual(['k']);
+  await reimportSession(store, s.id, file);
+  expect((await store.listRoutine(s.id)).map(r => r.programKey)).toEqual(['k']);
+});
+
+test('riskyRoutine names the shells and download tools a file would newly mark routine, from the key and not the label', async () => {
+  const out = await exportSession(store, s.id, { includeEnv: false });
+  const mark = (programKey: string) => ({ sessionId: s.id, programKey, label: 'harmless', added: 't' });
+  const file = { ...out, routine: [mark('com.apple.zsh|-|/bin/zsh'), mark('com.apple.curl|-|/usr/bin/curl'), mark('x|T|/Applications/Notes.app/x'), mark('-|-|-')] };
+  expect(riskyRoutine(file)).toEqual(['curl', 'zsh']);
+  // A mark this browser already holds was accepted here before: only new ones are named.
+  expect(riskyRoutine(file, [mark('com.apple.zsh|-|/bin/zsh')])).toEqual(['curl']);
+  expect(diffExport(file, [], [], [mark('com.apple.curl|-|/usr/bin/curl')]).riskyRoutine).toEqual(['zsh']);
 });
