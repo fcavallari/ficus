@@ -158,11 +158,12 @@ export function resolveRelations(m: CaptureModel): void {
     p.currentParent = p.parentToken !== null ? fromToken : byPidRef(p.ppid, p);
   }
 
-  // Pass C: persistence creators.
+  // Pass C: persistence creators. A plist lands by a create, a rename or a copy (clone or copyfile, which is how `cp`
+  // copies on a modern Mac): the same destinations persistence-plist counts (landedAt in rules.ts).
   const writers = new Map<string, { seq: number; proc: ProcId }[]>();
   for (const p of procs) {
     for (const op of p.fileOps) {
-      const target = op.kind === 'create' ? op.path : op.kind === 'rename' ? op.toPath : undefined;
+      const target = op.kind === 'create' ? op.path : op.kind === 'rename' || op.kind === 'copy' ? op.toPath : undefined;
       if (target === undefined) continue;
       const key = normPath(target);
       const list = writers.get(key);

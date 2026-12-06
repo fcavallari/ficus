@@ -6,7 +6,8 @@ import type { CaptureModel, FileOp, Image } from '../src/model/types';
 import { analyze } from '../src/rules/engine';
 import { fileLedger } from '../src/rules/ledger';
 import { processTimeline } from '../src/ui/timeline';
-import { capture, img, proc } from './synth';
+import { registrant, resolveRelations } from '../src/model/relations';
+import { capture, img, persistenceItem, proc } from './synth';
 
 // `clone` (APFS clonefile) and `copyfile` events are how `cp`, Finder and a stealer's own code copy files on a modern Mac.
 // They are modelled as one file operation, kind 'copy': path is the source, toPath the destination.
@@ -104,6 +105,17 @@ describe('what the rules do with a copy', () => {
     const f = findings(story(unsigned('/Users/u/Downloads/s/x'), [copy('/tmp/a.plist', '/Users/u/Library/LaunchAgents/com.evil.plist')]), 'persistence-plist');
     expect(f).toHaveLength(1);
     expect(f[0]!.evidence).toContain('/Users/u/Library/LaunchAgents/com.evil.plist');
+  });
+
+  test('a launch item whose plist was copied into place names the copier as its creator', () => {
+    const plist = '/Users/u/Library/LaunchAgents/com.evil.plist';
+    const m = capture([proc('100:1', [unsigned('/Users/u/Downloads/s/x')], { fileOps: [copy('/tmp/a.plist', plist)] })],
+      [persistenceItem({ plistPath: plist, seq: 9 })]);
+    resolveRelations(m);
+    expect(m.persistence[0]!.creator).toBe('100:1');
+    expect(registrant(m, m.persistence[0]!)).toEqual({ id: '100:1', via: 'creator' });
+    // One act, one row: the item is the copier's, not a standalone persistence row beside it.
+    expect(analyze(m).queue.map(q => q.procId)).toEqual(['100:1']);
   });
 
   test('the file ledger counts the destination of a copy as a file that appeared', () => {
