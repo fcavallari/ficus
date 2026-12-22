@@ -51,7 +51,7 @@ On the lab host, build with `npm run build:observe`. Start the local helper in T
 
 In the matching Yopo build, open **Yopo → Ficus Observation…**, select **Connect to Ficus…**, and choose that descriptor. Wait for **Collection active**, then click **Run Benign Example**. The alert shows the observed root and the process that created the marker. Click **Pause VM**. Yopo displays **VM suspended** once Tart confirms suspension and the capture has been closed on the host.
 
-The client connects to a per-session authenticated endpoint on host loopback. The helper owns the cloned VMs and accepts only the fixed observation and pause actions. The helper logs the readiness and alert messages in `events.jsonl` and keeps the raw `capture.jsonl` beside them. Stop the helper in Terminal after reviewing the result. It removes the connection descriptor and prints the name of any suspended guest for explicit disposal.
+The client connects to a per-session authenticated endpoint on host loopback. The helper owns the cloned VMs and accepts only the fixed observation and pause actions. The helper logs the readiness and alert messages in `events.jsonl` and keeps the raw `capture.jsonl` beside them. Stop the helper in Terminal after reviewing the result. It removes the connection descriptor and deletes the gateway clone. It keeps the guest clone when Tart confirmed suspension or when the session failed, prints its name as `Retained guest: NAME`, and leaves `tart delete NAME` to you.
 
 ## The images
 

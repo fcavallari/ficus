@@ -52,7 +52,16 @@ beforeAll(() => {
   temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ficus-session-'));
   const lab = path.join(temp, 'lab');
   fs.mkdirSync(lab);
-  fs.writeFileSync(path.join(lab, 'check-isolation.sh'), '#!/bin/bash\nexit 0\n');
+  // Counts its calls so a test can fail the first check (before collection) or the re-check before the fixture.
+  fs.writeFileSync(path.join(lab, 'check-isolation.sh'), [
+    '#!/bin/bash',
+    'n=$(( $(cat "$MOCK_ROOT/isolation-checks" 2>/dev/null || echo 0) + 1 ))',
+    'echo "$n" > "$MOCK_ROOT/isolation-checks"',
+    'if { [ "$MOCK_MODE" = isolation-fails ] && [ "$n" = 1 ]; } || { [ "$MOCK_MODE" = isolation-recheck-fails ] && [ "$n" = 2 ]; }; then',
+    '  echo "stub isolation check failed" >&2; exit 1',
+    'fi',
+    '',
+  ].join('\n'));
   const build = path.join(temp, 'dist');
   execFileSync(path.join(ROOT, 'node_modules', '.bin', 'vite'), [
     'build', '--configLoader', 'runner', '-c', 'vite.observe.config.ts', '--outDir', build,
@@ -68,6 +77,8 @@ test.each([
   ['collector-dies', 'Collector stopped'],
   ['gateway-drops', 'Lab gateway is not running'],
   ['root-account', 'not the expected unprivileged user'],
+  ['isolation-fails', 'stub isolation check failed'],
+  ['isolation-recheck-fails', 'stub isolation check failed'],
 ])('does not start the fixture when %s', (mode, message) => {
   const dir = path.join(temp, mode);
   fs.mkdirSync(dir);
@@ -79,7 +90,7 @@ test.each([
   expect(result.status, result.stderr).toBe(1);
   expect(result.stderr).toContain(message);
   expect(fs.existsSync(path.join(dir, 'executed'))).toBe(false);
-  if (mode === 'root-account') {
+  if (mode === 'root-account' || mode === 'isolation-fails') {
     expect(fs.existsSync(capture)).toBe(false);
   } else {
     expect(fs.existsSync(capture)).toBe(true);
