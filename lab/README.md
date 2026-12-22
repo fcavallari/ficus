@@ -21,6 +21,43 @@ Authorized use only: your own lab, your own Mac. Never extract or run samples on
 | `trim-capture.py`, `make-samples.sh` | Cut a lab capture down to one sample's own processes (and renumber its events), and rebuild the five captures bundled with the page (`src/samples/data/*.jsonl.gz`, shown on the home page) from the lab's pinned runs. The same bytes every time. |
 | `summarize-core.ts`, `summarize-cli.ts`, `expected/` | Runs Ficus's own model and rules over a capture, lists the findings, and compares them with the behaviors public reports describe (`expected/<Family>.tsv`) into a `gap.md`: hit, miss, gap, review. See `expected/README.md`. |
 
+## Suspend an observation session
+
+For a manually supervised observation in disposable clones, start `lab-net.py` with `--suspendable-guest`. The flag enables Tart suspension only on the macOS guest. `READY` means both Tart processes are up. Wait for the guest agent, run `check-isolation.sh`, and collect to a new JSONL file on the host before running the benign workload. Keep the collector's stderr separate from that file. The launcher only supervises the two VMs. The caller owns the capture and should retain it on success and on failure.
+
+Send `SIGUSR1` to the supervisor PID to request suspension. In this mode Tart diagnostics go to stderr, and the supervisor reports these states on stdout.
+
+| Message | Meaning |
+|---|---|
+| `SUSPENDING` | The supervisor asked Tart to suspend the guest. |
+| `SUSPENDED` | The guest's Tart process exited successfully and `tart get` confirmed `suspended`. The supervisor stops the gateway and leaves the saved guest intact. Drain any remaining host-side capture output and close the segment. |
+| `SUSPEND_FAILED request-rejected` | Tart rejected the request. The pair stays isolated and a new request can be made. |
+| `SUSPEND_UNCONFIRMED timeout` | Tart has yet to confirm suspension. The supervisor keeps waiting for the guest process and ignores duplicate requests. A late confirmation still reports `SUSPENDED`. |
+| `SUSPEND_FAILED guest-exited-without-confirmation` | The guest exited and suspension could not be verified. The supervisor exits nonzero and the capture remains available. |
+| `GATEWAY_FAILED` | The gateway exited unexpectedly. If the guest suspension is verified, the supervisor also reports `SUSPENDED` and exits nonzero. |
+
+The confirmation window defaults to 30 seconds and can be set with `--suspend-timeout`. An explicit supervisor stop during this window waits for the pending request. An explicit stop after the window can end an unconfirmed session. The supervisor leaves VM deletion to the caller. A later restore should start both VMs on a private cable again, rerun the isolation check, and collect into a new segment. The automatic cleanup in `lab-run.sh` is for its own runs. Launch suspension-capable observations separately so their saved guest survives.
+
+## Run a benign headless observation
+
+With the disposable pair up on `lab-net.py`'s private cable, run `npm run build:observe`, then call `node dist-observe/lab-observe.mjs GUEST GATEWAY NEW_CAPTURE.jsonl` with the two clone names. The command takes a new capture path and runs a fixed file-creation fixture inside the guest as `nobody`. It requires the lab's configured `eslogger` permissions. Stop and discard the clones through the lab after the observation.
+
+The command checks isolation, records a unique readiness `exec` in the capture, then repeats the isolation and readiness checks before starting the workload. It verifies the gateway and collector again immediately before authorizing the fixture. The fixture creates the same temporary file from an unrelated process and then from a known descendant. Only the descendant produces `alert`. The live observer uses observed `fork` and `exec` edges and full audit-token identity. A missing or out-of-order edge can reduce attribution. The summary reports capture gaps and invalid records.
+
+Stdout carries versioned JSON Lines with one session ID, including `ready`, `root`, `unattributed`, `alert` and `summary`. Diagnostics go to stderr. The command writes the raw JSONL to the host before emitting corresponding events and retains it after failure. Use the lab summarizer or the offline viewer for later triage. The fixture's output measures time spent processing the event on the host, beginning when its complete line has been saved and is ready to parse.
+
+## Control a benign session from Yopo
+
+On the lab host, build with `npm run build:observe`. Start the local helper in Terminal with `node dist-observe/yopo-session.mjs NEW_SESSION_DIRECTORY`. It clones the configured `lab-gold` and `lab-gw` images and prints the path to a private session descriptor. Use a new directory for each session. The helper needs Node, Python 3 and Tart on Terminal's path.
+
+In the matching Yopo build, open **Yopo → Ficus Observation…**, select **Connect to Ficus…**, and choose that descriptor. Wait for **Collection active**, then click **Run Benign Example**. The alert shows the observed root and the process that created the marker. Click **Pause VM**. Yopo displays **VM suspended** once Tart confirms suspension and the capture has been closed on the host.
+
+If Yopo displays **Suspension not confirmed**, the pause request is still pending. The helper keeps waiting for Tart and can report a late confirmation. Ending the session while the request is pending can stop the guest and lose its in-memory state.
+
+The client connects to a per-session authenticated endpoint on host loopback. The helper owns the cloned VMs and accepts only the fixed observation and pause actions. It logs readiness, alerts, and capture integrity in `events.jsonl` and keeps the raw `capture.jsonl` beside it. If the stream closes while the pause is pending, the helper still reconciles the pause. If the guest responds to a fresh probe after the stream closes, the summary marks the capture as `interrupted`. If the guest does not respond and the pause is confirmed, the summary reports `tail-unconfirmed`, since Tart can close the stream while saving the guest. The panel can report a suspended guest with a failed session. Its detail shows capture, gateway, or clone-removal errors.
+
+Stop the helper in Terminal after reviewing the result. It removes the connection descriptor. It attempts to delete the gateway clone after the session and names the clone in the panel and in Terminal if deletion fails. It keeps the guest clone when Tart confirmed suspension or when the session failed, prints its name as `Retained guest: NAME`, and leaves `tart delete NAME` to you.
+
 ## The images
 
 - `lab-gold`: the **main** golden macOS guest (macOS 26.6.2, user `admin`), the one `lab-run.sh` clones unless told otherwise. Since 2026-11-19 it is the **developer image**: the lean image plus Node.js and npm, PHP, Go, Rust (Homebrew `cargo` and `rustc`), 7-Zip (`7zz`) and Google Chrome. Configured, shut down, never booted again. `/etc/lab-golden-image` says `variant=dev` and lists the tools.

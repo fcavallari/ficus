@@ -9,14 +9,29 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 const LAUNCHER = path.resolve(__dirname, '..', 'lab', 'lab-net.py');
 
 const STUB = `#!/usr/bin/env python3
-import json, os, signal, socket, sys, time
+import json, os, pathlib, signal, socket, sys, time
 log = os.environ["STUB_LOG"]
+request = pathlib.Path(log + ".suspend")
+saved = pathlib.Path(log + ".saved")
+mode = os.environ.get("STUB_SUSPEND", "success")
 def write(rec):
     with open(log, "a") as f:
         f.write(json.dumps(rec) + "\\n")
 args = sys.argv[1:]
 if args[0] == "stop":
     write({"op": "stop", "name": args[1]})
+    if args[1].startswith("gw"):
+        time.sleep(float(os.environ.get("STUB_GATEWAY_STOP_DELAY", "0")))
+    sys.exit(0)
+if args[0] == "suspend":
+    write({"op": "suspend", "name": args[1]})
+    if mode == "reject":
+        sys.exit(1)
+    request.touch()
+    sys.exit(0)
+if args[0] == "get":
+    write({"op": "get", "name": args[1]})
+    print("bad json" if mode == "bad-state" else json.dumps({"State": "suspended" if saved.exists() else "stopped"}))
     sys.exit(0)
 name = args[-1]
 fd = next(int(a.split("=", 1)[1]) for a in args if a.startswith("--net-fd="))
@@ -35,6 +50,14 @@ else:
 write(rec)
 signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
 while True:
+    if request.exists():
+        if name.startswith("gw") and mode in ("gateway-exit", "gateway-exit-snapshot"):
+            sys.exit(3)
+        if not name.startswith("gw") and mode not in ("never", "gateway-exit"):
+            time.sleep(float(os.environ.get("STUB_SUSPEND_DELAY", "0")))
+            if mode != "no-snapshot":
+                saved.touch()
+            sys.exit(1 if mode == "bad-exit" else 0)
     time.sleep(0.1)
 `;
 
@@ -54,6 +77,7 @@ interface Rec { op: string; name: string; pid?: number; args?: string[]; fd?: nu
 const records = (): Rec[] => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l) as Rec) : []);
 const runs = () => records().filter(r => r.op === 'run');
 const stops = () => records().filter(r => r.op === 'stop').map(r => r.name).sort();
+const requests = () => records().filter(r => r.op === 'suspend').map(r => r.name);
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const env = (extra: Record<string, string> = {}) => ({ PATH: process.env.PATH ?? '', LAB_TART: tart, STUB_LOG: logFile, ...extra });
 
@@ -166,5 +190,118 @@ describe('lab/lab-net.py', () => {
 
   test('a missing --guest exits 2', () => {
     expect(spawnSync('python3', [LAUNCHER, '--gateway', 'gw-1'], { env: env() }).status).toBe(2);
+  });
+
+  const suspensionArgs = ['--gateway', 'gw-1', '--guest', 'g-1', '--suspendable-guest'];
+
+  test('suspends only the guest, checks its state, and stops only the gateway', async () => {
+    const launcher = start(suspensionArgs);
+    await launcher.ready;
+    const gateway = runs().find(r => r.name === 'gw-1')!;
+    const guest = runs().find(r => r.name === 'g-1')!;
+    expect(gateway.args).not.toContain('--suspendable');
+    expect(guest.args).toContain('--suspendable');
+    launcher.child.kill('SIGUSR1');
+    expect(await launcher.exited).toBe(0);
+    expect(launcher.output().trim().split('\n')).toEqual(['READY', 'SUSPENDING', 'SUSPENDED']);
+    expect(requests()).toEqual(['g-1']);
+    expect(records().filter(r => r.op === 'get').map(r => r.name)).toEqual(['g-1']);
+    expect(stops()).toEqual(['gw-1']);
+    expect(fs.existsSync(logFile + '.saved')).toBe(true);
+    expect(alive(gateway.pid!)).toBe(false);
+    expect(alive(guest.pid!)).toBe(false);
+  });
+
+  test('keeps isolated VMs running when Tart rejects suspension', async () => {
+    const launcher = start(suspensionArgs, { STUB_SUSPEND: 'reject' });
+    try {
+      await launcher.ready;
+      launcher.child.kill('SIGUSR1');
+      await until(() => launcher.output().includes('SUSPEND_FAILED request-rejected'));
+      expect(launcher.output()).toContain('SUSPEND_FAILED request-rejected');
+      expect(requests()).toEqual(['g-1']);
+      expect(stops()).toEqual([]);
+      expect(runs().every(r => alive(r.pid!))).toBe(true);
+    } finally {
+      launcher.child.kill('SIGTERM');
+      await launcher.exited;
+    }
+  });
+
+  test('reports timeout, ignores duplicate requests, and reconciles late suspension', async () => {
+    const launcher = start([...suspensionArgs, '--suspend-timeout', '0.2'], { STUB_SUSPEND_DELAY: '0.7' });
+    await launcher.ready;
+    launcher.child.kill('SIGUSR1');
+    await until(() => launcher.output().includes('SUSPEND_UNCONFIRMED timeout'));
+    expect(launcher.output()).toContain('SUSPEND_UNCONFIRMED timeout');
+    launcher.child.kill('SIGUSR1');
+    expect(await launcher.exited).toBe(0);
+    expect(launcher.output().trim().split('\n').at(-1)).toBe('SUSPENDED');
+    expect(requests()).toEqual(['g-1']);
+    expect(stops()).toEqual(['gw-1']);
+  });
+
+  test('lets an in-progress suspension complete when the supervisor is told to stop', async () => {
+    const launcher = start(suspensionArgs, { STUB_SUSPEND_DELAY: '0.5' });
+    await launcher.ready;
+    launcher.child.kill('SIGUSR1');
+    await until(() => requests().length === 1);
+    launcher.child.kill('SIGTERM');
+    expect(await launcher.exited).toBe(0);
+    expect(launcher.output()).toContain('\nSUSPENDED\n');
+    expect(stops()).toEqual(['gw-1']);
+  });
+
+  test.each(['no-snapshot', 'bad-state', 'bad-exit'])('reports %s as a failed suspension', async mode => {
+    const launcher = start(suspensionArgs, { STUB_SUSPEND: mode });
+    await launcher.ready;
+    launcher.child.kill('SIGUSR1');
+    expect(await launcher.exited).toBe(1);
+    expect(launcher.output()).toContain('SUSPEND_FAILED guest-exited-without-confirmation');
+    expect(launcher.output()).not.toContain('\nSUSPENDED\n');
+    expect(stops()).toEqual(['gw-1']);
+  });
+
+  test('stops the still-running guest when the gateway fails during a pending suspension', async () => {
+    const launcher = start([...suspensionArgs, '--suspend-timeout', '0.2'], { STUB_SUSPEND: 'gateway-exit' });
+    await launcher.ready;
+    launcher.child.kill('SIGUSR1');
+    expect(await launcher.exited).toBe(1);
+    expect(launcher.output()).not.toContain('\nSUSPENDED\n');
+    expect(launcher.output()).toContain('\nGATEWAY_FAILED\n');
+    expect(launcher.errors()).toContain('gateway exited unexpectedly');
+    expect(stops()).toEqual(['g-1']);
+  });
+
+  test('reports both gateway failure and verified guest suspension', async () => {
+    const launcher = start(suspensionArgs, { STUB_SUSPEND: 'gateway-exit-snapshot', STUB_SUSPEND_DELAY: '0.4' });
+    await launcher.ready;
+    launcher.child.kill('SIGUSR1');
+    expect(await launcher.exited).toBe(1);
+    expect(launcher.output().trim().split('\n')).toEqual(['READY', 'SUSPENDING', 'GATEWAY_FAILED', 'SUSPENDED']);
+    expect(stops()).toEqual([]);
+  });
+
+  test('retains an externally saved snapshot without claiming a supervisor suspension succeeded', async () => {
+    const launcher = start(suspensionArgs);
+    await launcher.ready;
+    fs.writeFileSync(logFile + '.suspend', '');
+    expect(await launcher.exited).toBe(1);
+    expect(launcher.output().trim()).toBe('READY');
+    expect(fs.existsSync(logFile + '.saved')).toBe(true);
+    expect(stops()).toEqual(['gw-1']);
+  });
+
+  test('preserves a guest that finishes saving while the gateway is being stopped', async () => {
+    const launcher = start([...suspensionArgs, '--suspend-timeout', '0.2'], {
+      STUB_SUSPEND_DELAY: '1', STUB_GATEWAY_STOP_DELAY: '1.5',
+    });
+    await launcher.ready;
+    launcher.child.kill('SIGUSR1');
+    await until(() => launcher.output().includes('SUSPEND_UNCONFIRMED timeout'));
+    launcher.child.kill('SIGTERM');
+    expect(await launcher.exited).toBe(1);
+    expect(stops()).toEqual(['gw-1']);
+    expect(fs.existsSync(logFile + '.saved')).toBe(true);
   });
 });
