@@ -16,6 +16,7 @@ const running: ChildProcess[] = [];
 const TART = `#!/usr/bin/env python3
 import json, os, pathlib, sys, time
 root = pathlib.Path(os.environ["MOCK_ROOT"])
+mode = os.environ["MOCK_MODE"]
 args = sys.argv[1:]
 with (root / "calls").open("a") as f:
     f.write(json.dumps(args) + "\\n")
@@ -25,6 +26,8 @@ def lines():
     return stream.read_text().splitlines() if stream.exists() else []
 def append(event):
     event["global_seq_num"] = len(lines()) + 1
+    if mode.endswith("with-gap") and event["global_seq_num"] >= 3:
+        event["global_seq_num"] += 1
     with stream.open("a") as f:
         f.write(json.dumps(event) + "\\n")
 def proc(pid, version, path, ids=False):
@@ -38,6 +41,11 @@ def ended():
     return (root / "ended").exists() or os.getppid() == 1
 if args[0] == "get":
     print(json.dumps({"State": "running"}))
+elif args[0] == "delete" and args[1].startswith("yopo-gw-") and "cleanup-fails" in mode:
+    print("simulated clone removal failure", file=sys.stderr)
+    sys.exit(1)
+elif args[2:] == ["/usr/bin/true"] and mode.startswith("suspend-delayed-uncertain") and (root / "collector-cut").exists():
+    sys.exit(1)
 elif args[0] in ("clone", "delete") or args[2:] == ["/usr/bin/true"]:
     pass
 elif args[2:4] == ["/usr/bin/true", "FICUS_READY"]:
@@ -46,7 +54,7 @@ elif args[2:4] == ["/usr/bin/true", "FICUS_READY"]:
             "event": {"exec": {"target": proc(20, n + 1, "/usr/bin/true"), "args": args[2:]}}})
 elif "/usr/bin/eslogger" in args:
     seen = 0
-    while not ended():
+    while os.getppid() != 1 and not (root / "collector-cut").exists():
         new = lines()[seen:]
         for line in new:
             print(line, flush=True)
@@ -78,13 +86,16 @@ def suspend(*_):
         print("SUSPEND_FAILED request-rejected", flush=True)
         return
     if os.environ["MOCK_MODE"].startswith("suspend-delayed"):
-        if os.environ["MOCK_MODE"] == "suspend-delayed":
+        if os.environ["MOCK_MODE"] != "suspend-delayed-silent":
             print("SUSPEND_UNCONFIRMED timeout", flush=True)
         while not (root / "confirm-pause").exists():
             time.sleep(0.02)
     (root / "ended").touch()
+    gateway_failed = "gateway-fails" in os.environ["MOCK_MODE"]
+    if gateway_failed:
+        print("GATEWAY_FAILED", flush=True)
     print("SUSPENDED", flush=True)
-    sys.exit(0)
+    sys.exit(1 if gateway_failed else 0)
 def stop(*_):
     log("SIGTERM")
     (root / "ended").touch()
@@ -156,15 +167,16 @@ async function start(mode: string) {
       req.on('error', fail);
       req.end(body);
     });
-  const until = async (...phases: string[]) => {
+  const untilState = async (matches: (state: Record<string, any>) => boolean) => {
     const deadline = Date.now() + 20_000;
     for (;;) {
       const { state } = await call('GET', '/session');
-      if (phases.includes(state.phase)) return state;
+      if (matches(state)) return state;
       if (Date.now() > deadline) throw new Error(`still ${state.phase} (${state.detail}); ${stderr}`);
       await new Promise(done => setTimeout(done, 50));
     }
   };
+  const until = (...phases: string[]) => untilState(state => phases.includes(state.phase));
   const read = (name: string) => fs.existsSync(path.join(root, name)) ? fs.readFileSync(path.join(root, name), 'utf8') : '';
   const calls = () => read('calls').trim().split('\n').map(line => JSON.parse(line) as string[]);
   const finish = () => {
@@ -172,13 +184,15 @@ async function start(mode: string) {
     return exited;
   };
   const touch = (name: string) => fs.writeFileSync(path.join(root, name), '');
-  return { folder, descriptor, port, token, call, until, read, calls, finish, touch, stderr: () => stderr };
+  return { folder, descriptor, port, token, call, until, untilState, read, calls, finish, touch, stderr: () => stderr };
 }
 
 type Session = Awaited<ReturnType<typeof start>>;
 const fixtureRuns = (s: Session) => s.calls().filter(args => args.includes('ficus-observed-root')).length;
 const names = (s: Session) => s.calls().filter(args => args[0] === 'clone').map(args => args[2]);
 const deleted = (s: Session) => s.calls().filter(args => args[0] === 'delete').map(args => args[1]);
+const captureSummary = (s: Session) => fs.readFileSync(path.join(s.folder, 'events.jsonl'), 'utf8')
+  .trim().split('\n').map(line => JSON.parse(line)).find(event => event.kind === 'summary');
 
 test('refuses any request without the token, the exact Host, or with an Origin', async () => {
   const s = await start('ok');
@@ -225,6 +239,7 @@ test('runs once, pauses once, keeps the guest and removes the descriptor', async
   expect(await s.call('POST', '/pause')).toMatchObject({ status: 202, state: { phase: 'pausing' } });
   expect((await s.call('POST', '/pause')).status, 'second pause').toBe(409);
   expect(await s.until('paused', 'failed')).toMatchObject({ phase: 'paused', vm: 'suspended', collection: 'preserved' });
+  expect(captureSummary(s)).toMatchObject({ status: 'complete', captureStatus: 'no-gaps-observed' });
   expect(s.read('launcher')).toBe('SIGUSR1\n');
 
   expect(await s.finish()).toBe(0);
@@ -289,6 +304,92 @@ test('lets the operator end an unconfirmed pause', async () => {
   expect(s.read('launcher')).toBe('SIGUSR1\nSIGTERM\n');
   expect(fs.existsSync(s.descriptor)).toBe(false);
 }, 60_000);
+
+test('keeps an interrupted capture and reconciles the pending suspension', async () => {
+  const s = await start('suspend-delayed');
+  await s.until('ready');
+  expect((await s.call('POST', '/run')).status).toBe(202);
+  await s.until('alert');
+  expect((await s.call('POST', '/pause')).status).toBe(202);
+  await s.until('pause-unconfirmed');
+  s.touch('collector-cut');
+  expect(await s.untilState(state => state.collection === 'ended')).toMatchObject({
+    phase: 'pause-unconfirmed',
+  });
+  expect(s.read('launcher')).toBe('SIGUSR1\n');
+  s.touch('confirm-pause');
+  const end = await s.until('paused', 'failed');
+  expect(end).toMatchObject({ phase: 'failed', vm: 'suspended', collection: 'ended', integrity: 'interrupted' });
+  expect(end.detail).toContain('collector stopped before suspension was confirmed');
+  expect(captureSummary(s)).toMatchObject({
+    status: 'incomplete', captureStatus: 'interrupted', stoppedBy: 'confirmed-pause',
+  });
+  expect(fs.statSync(end.capture).size).toBeGreaterThan(0);
+  expect(await s.finish()).toBe(1);
+  expect(s.read('launcher')).toBe('SIGUSR1\n');
+  expect(deleted(s)).toEqual([names(s)[1]]);
+}, 60_000);
+
+test.each([
+  ['suspend-delayed-uncertain', 'tail-unconfirmed'],
+  ['suspend-delayed-uncertain-with-gap', 'gaps-observed'],
+])('reports an unverified tail and preserves known gaps in %s', async (mode, integrity) => {
+  const s = await start(mode);
+  await s.until('ready');
+  expect((await s.call('POST', '/run')).status).toBe(202);
+  await s.until('alert');
+  expect((await s.call('POST', '/pause')).status).toBe(202);
+  await s.until('pause-unconfirmed');
+  s.touch('collector-cut');
+  await s.untilState(state => state.collection === 'ended');
+  s.touch('confirm-pause');
+  const end = await s.until('paused', 'failed');
+  expect(end).toMatchObject({
+    phase: 'paused', vm: 'suspended', collection: 'preserved', integrity, tailUnconfirmed: true,
+  });
+  expect(end.detail).toContain('coverage through suspension could not be verified');
+  expect(captureSummary(s)).toMatchObject({ status: 'incomplete', captureStatus: integrity, tailUnconfirmed: true });
+  expect(await s.finish()).toBe(0);
+}, 60_000);
+
+test('reports a missing host capture even when the guest suspended', async () => {
+  const s = await start('suspend-delayed');
+  await s.until('ready');
+  expect((await s.call('POST', '/run')).status).toBe(202);
+  await s.until('alert');
+  expect((await s.call('POST', '/pause')).status).toBe(202);
+  await s.until('pause-unconfirmed');
+  fs.unlinkSync(path.join(s.folder, 'capture.jsonl'));
+  s.touch('confirm-pause');
+  expect(await s.until('paused', 'failed')).toMatchObject({
+    phase: 'failed', vm: 'suspended', collection: 'ended', capture: '', detail: 'The host capture file is missing.',
+  });
+  expect(await s.finish()).toBe(1);
+}, 60_000);
+
+test.each(['gateway-fails', 'cleanup-fails', 'gateway-fails-cleanup-fails'])(
+  'reports %s separately from a verified suspension and capture', async mode => {
+    const s = await start(mode);
+    await s.until('ready');
+    expect((await s.call('POST', '/run')).status).toBe(202);
+    await s.until('alert');
+    expect((await s.call('POST', '/pause')).status).toBe(202);
+    const end = await s.until('paused', 'failed');
+    const [, gateway] = names(s);
+    const problems = [];
+    if (mode.includes('gateway-fails')) problems.push('The lab gateway exited unexpectedly.');
+    if (mode.includes('cleanup-fails')) {
+      problems.push(`Could not remove clone ${gateway}.`);
+      expect(s.stderr()).toContain('simulated clone removal failure');
+    }
+    expect(end).toMatchObject({
+      phase: 'failed', vm: 'suspended', collection: 'preserved', integrity: 'no-gaps-observed',
+      detail: problems.join(' '),
+    });
+    expect(deleted(s)).toEqual([gateway]);
+    expect(fs.statSync(end.capture).size).toBeGreaterThan(0);
+    expect(await s.finish()).toBe(1);
+  }, 60_000);
 
 test('a failed isolation check blocks Run, stops the launcher and keeps the guest', async () => {
   const s = await start('isolation-fails');

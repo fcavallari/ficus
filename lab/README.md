@@ -34,6 +34,7 @@ Send `SIGUSR1` to the supervisor PID to request suspension. In this mode Tart di
 | `SUSPEND_FAILED request-rejected` | Tart rejected the request. The pair stays isolated and a new request can be made. |
 | `SUSPEND_UNCONFIRMED timeout` | Tart has yet to confirm suspension. The supervisor keeps waiting for the guest process and ignores duplicate requests. A late confirmation still reports `SUSPENDED`. |
 | `SUSPEND_FAILED guest-exited-without-confirmation` | The guest exited and suspension could not be verified. The supervisor exits nonzero and the capture remains available. |
+| `GATEWAY_FAILED` | The gateway exited unexpectedly. If the guest suspension is verified, the supervisor also reports `SUSPENDED` and exits nonzero. |
 
 The confirmation window defaults to 30 seconds and can be set with `--suspend-timeout`. An explicit supervisor stop during this window waits for the pending request. An explicit stop after the window can end an unconfirmed session. The supervisor leaves VM deletion to the caller. A later restore should start both VMs on a private cable again, rerun the isolation check, and collect into a new segment. The automatic cleanup in `lab-run.sh` is for its own runs. Launch suspension-capable observations separately so their saved guest survives.
 
@@ -53,7 +54,9 @@ In the matching Yopo build, open **Yopo → Ficus Observation…**, select **Con
 
 If Yopo displays **Suspension not confirmed**, the pause request is still pending. The helper keeps waiting for Tart and can report a late confirmation. Ending the session while the request is pending can stop the guest and lose its in-memory state.
 
-The client connects to a per-session authenticated endpoint on host loopback. The helper owns the cloned VMs and accepts only the fixed observation and pause actions. The helper logs the readiness and alert messages in `events.jsonl` and keeps the raw `capture.jsonl` beside them. Stop the helper in Terminal after reviewing the result. It removes the connection descriptor and deletes the gateway clone. It keeps the guest clone when Tart confirmed suspension or when the session failed, prints its name as `Retained guest: NAME`, and leaves `tart delete NAME` to you.
+The client connects to a per-session authenticated endpoint on host loopback. The helper owns the cloned VMs and accepts only the fixed observation and pause actions. It logs readiness, alerts, and capture integrity in `events.jsonl` and keeps the raw `capture.jsonl` beside it. If the stream closes while the pause is pending, the helper still reconciles the pause. If the guest responds to a fresh probe after the stream closes, the summary marks the capture as `interrupted`. If the guest does not respond and the pause is confirmed, the summary reports `tail-unconfirmed`, since Tart can close the stream while saving the guest. The panel can report a suspended guest with a failed session. Its detail shows capture, gateway, or clone-removal errors.
+
+Stop the helper in Terminal after reviewing the result. It removes the connection descriptor. It attempts to delete the gateway clone after the session and names the clone in the panel and in Terminal if deletion fails. It keeps the guest clone when Tart confirmed suspension or when the session failed, prints its name as `Retained guest: NAME`, and leaves `tart delete NAME` to you.
 
 ## The images
 

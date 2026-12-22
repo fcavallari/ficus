@@ -125,8 +125,11 @@ def supervise(tart, guest_name, processes, suspendable, suspend_timeout):
         if guest_code is not None:
             if suspend_deadline is not None:
                 if guest_code == 0 and suspension_state(tart, guest_name) == "suspended":
+                    gateway_failed = gateway.poll() is not None
+                    if gateway_failed:
+                        print("GATEWAY_FAILED", flush=True)
                     print("SUSPENDED", flush=True)
-                    return 0 if gateway_code is None else 1
+                    return 1 if gateway_failed else 0
                 print("SUSPEND_FAILED guest-exited-without-confirmation", flush=True)
             elif suspendable:
                 print("error: guest exited without a supervisor suspension request", file=sys.stderr)
@@ -138,6 +141,8 @@ def supervise(tart, guest_name, processes, suspendable, suspend_timeout):
             print("SUSPEND_UNCONFIRMED timeout", flush=True)
             timed_out = True
         if gateway_code is not None and (not pending or timed_out):
+            if suspendable:
+                print("GATEWAY_FAILED", flush=True)
             print("error: gateway exited unexpectedly", file=sys.stderr)
             return 1
         if stop_requested and (not pending or timed_out):

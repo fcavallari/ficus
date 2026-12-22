@@ -51,7 +51,7 @@ write(rec)
 signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
 while True:
     if request.exists():
-        if name.startswith("gw") and mode == "gateway-exit":
+        if name.startswith("gw") and mode in ("gateway-exit", "gateway-exit-snapshot"):
             sys.exit(3)
         if not name.startswith("gw") and mode not in ("never", "gateway-exit"):
             time.sleep(float(os.environ.get("STUB_SUSPEND_DELAY", "0")))
@@ -268,8 +268,18 @@ describe('lab/lab-net.py', () => {
     launcher.child.kill('SIGUSR1');
     expect(await launcher.exited).toBe(1);
     expect(launcher.output()).not.toContain('\nSUSPENDED\n');
+    expect(launcher.output()).toContain('\nGATEWAY_FAILED\n');
     expect(launcher.errors()).toContain('gateway exited unexpectedly');
     expect(stops()).toEqual(['g-1']);
+  });
+
+  test('reports both gateway failure and verified guest suspension', async () => {
+    const launcher = start(suspensionArgs, { STUB_SUSPEND: 'gateway-exit-snapshot', STUB_SUSPEND_DELAY: '0.4' });
+    await launcher.ready;
+    launcher.child.kill('SIGUSR1');
+    expect(await launcher.exited).toBe(1);
+    expect(launcher.output().trim().split('\n')).toEqual(['READY', 'SUSPENDING', 'GATEWAY_FAILED', 'SUSPENDED']);
+    expect(stops()).toEqual([]);
   });
 
   test('retains an externally saved snapshot without claiming a supervisor suspension succeeded', async () => {

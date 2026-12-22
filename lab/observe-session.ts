@@ -23,8 +23,10 @@ done
 export interface ObservationControl {
   emit: (event: Record<string, unknown>) => void;
   ensureRunning: () => void;
-  waitForRun: (collectorClosed: Promise<void>) => Promise<void>;
-  waitForPause: (collectorClosed: Promise<void>, collectorActive: () => boolean) => Promise<void>;
+  waitForRun: (collectorActive: () => boolean) => Promise<void>;
+  waitForPause: (collectorActive: () => boolean) => Promise<void>;
+  pausePending: () => boolean;
+  pauseConfirmed: () => boolean;
 }
 
 export async function observe(guest: string, gateway: string, capturePath: string, control?: ObservationControl): Promise<void> {
@@ -62,10 +64,24 @@ export async function observe(guest: string, gateway: string, capturePath: strin
   let collectorError: unknown;
   let recordingError: unknown;
   let stoppingCollector = false;
+  let tailProbe: Promise<boolean> | undefined;
+  const interruption = 'Capture interrupted: the collector stopped before suspension was confirmed.';
+  function collectorStopped() {
+    if (stoppingCollector || control?.pauseConfirmed() || collectorError || recordingError) return;
+    if (control?.pausePending()) {
+      // Tart can close its exec stream while saving the VM. A response to a fresh exec proves
+      // the guest was still executing after the collector stopped.
+      tailProbe ??= exec(TART, ['exec', guest, READY_PROGRAM], { timeout: 2000 }).then(() => true, () => false);
+    } else {
+      collectorError = new Error(control ? interruption : 'Collector exited before teardown');
+    }
+  }
+  collector.stdout.once('end', collectorStopped);
   const closed = new Promise<void>(resolve => {
     collector.on('error', error => { collectorError = error; });
-    collector.once('exit', () => {
-      if (!stoppingCollector) collectorError ??= new Error('Collector exited before teardown');
+    collector.once('exit', (_code, signal) => {
+      if (signal && !stoppingCollector && !control?.pauseConfirmed()) collectorError ??= new Error(interruption);
+      collectorStopped();
     });
     collector.once('close', () => resolve());
   });
@@ -127,7 +143,7 @@ export async function observe(guest: string, gateway: string, capturePath: strin
   let paused = false;
   try {
     await proveReadiness();
-    if (control) await control.waitForRun(closed);
+    if (control) await control.waitForRun(collectorActive);
     await checkIsolation();
     await proveReadiness();
     await checkGateway();
@@ -147,7 +163,7 @@ export async function observe(guest: string, gateway: string, capturePath: strin
     await asObserver('/usr/bin/touch', go);
     await waitUntil(() => observation.alerts === 1, 'alert from the observed tree');
     if (control) {
-      await control.waitForPause(closed, collectorActive);
+      await control.waitForPause(collectorActive);
       paused = true;
       completed = true;
       return;
@@ -166,13 +182,19 @@ export async function observe(guest: string, gateway: string, capturePath: strin
     clearTimeout(kill);
     await recording;
     closeSync(fd);
-    const captureError = recordingError ?? (paused ? undefined : collectorError);
+    if (await tailProbe) collectorError ??= new Error(interruption);
+    const captureError = recordingError ?? collectorError;
+    const tailUnconfirmed = paused && tailProbe !== undefined && !captureError;
     const gaps = Object.values(observation.coverage).some(count => count > 0);
-    emit({ kind: 'summary', status: completed && !captureError ? 'complete' : 'incomplete',
-      captureStatus: captureError ? 'interrupted' : gaps ? 'gaps-observed' : 'no-gaps-observed',
+    const captureStatus = !completed || captureError ? 'interrupted'
+      : gaps ? 'gaps-observed' : tailUnconfirmed ? 'tail-unconfirmed' : 'no-gaps-observed';
+    emit({ kind: 'summary', status: completed && !captureError && !tailUnconfirmed ? 'complete' : 'incomplete',
+      captureStatus,
       stoppedBy: paused ? 'confirmed-pause' : 'observation-end',
       alerts: observation.alerts, unattributed: observation.unattributed,
-      coverage: observation.coverage });
+      coverage: observation.coverage,
+      ...(tailUnconfirmed ? { tailUnconfirmed } : {}),
+      ...(captureError instanceof Error ? { captureError: captureError.message } : {}) });
     if (completed && captureError) throw captureError;
   }
 }
