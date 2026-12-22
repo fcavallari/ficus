@@ -16,6 +16,9 @@
   },
   "license": "MIT",
   "type": "module",
+  "workspaces": [
+    "lab"
+  ],
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@tanstack/react-virtual": "^3.14.26",
