@@ -32,6 +32,7 @@ async function run(output: string): Promise<void> {
   let vmExit = false;
   let port = 0;
   let pauseRequestedAt: number | undefined;
+  let decisionDeadline = 0;
   let canPause: (() => boolean) | undefined;
   let supervisor: ReturnType<typeof spawn> | undefined;
   const clones: string[] = [];
@@ -90,14 +91,18 @@ async function run(output: string): Promise<void> {
   process.on('SIGINT', stopSession);
   process.on('SIGTERM', stopSession);
 
-  async function until(condition: () => boolean, seconds: number, message: string,
-    reconcile = () => false): Promise<void> {
+  function markPauseUnconfirmed() {
+    state.phase = 'pause-unconfirmed';
+    state.detail = 'Tart has not confirmed suspension yet.';
+  }
+
+  async function until(condition: () => boolean, seconds: number, message: string): Promise<void> {
     const deadline = performance.now() + seconds * 1000;
     while (!condition()) {
-      if ((stop && !reconcile()) || vmExit || performance.now() >= deadline) throw new Error(message);
+      if (stop || vmExit || performance.now() >= deadline) throw new Error(message);
       await delay(75);
     }
-    if (stop && !reconcile()) throw new Error('Session cancelled');
+    if (stop) throw new Error('Session cancelled');
   }
 
   try {
@@ -118,12 +123,10 @@ async function run(output: string): Promise<void> {
         confirmed = true;
         state.vm = 'suspended';
       }
-      if (line.startsWith('SUSPEND_UNCONFIRMED')) {
-        state.phase = 'pause-unconfirmed';
-        state.detail = 'Tart has not confirmed suspension yet.';
-      }
+      if (line.startsWith('SUSPEND_UNCONFIRMED')) markPauseUnconfirmed();
       if (line === 'SUSPEND_FAILED request-rejected') {
         pauseRequestedAt = undefined;
+        decisionDeadline = performance.now() + 120_000;
         state.phase = 'alert';
         state.detail = 'Tart rejected the pause request.';
       }
@@ -161,14 +164,22 @@ async function run(output: string): Promise<void> {
           void closed.then(() => { collectorLostBeforeRequest = pauseRequestedAt === undefined; });
           state.phase = 'alert';
           canPause = collectorActive;
-          const decisionDeadline = performance.now() + 120_000;
+          decisionDeadline = performance.now() + 120_000;
           try {
-            await until(() => {
-              if (confirmed || failed || collectorLostBeforeRequest) return true;
-              const deadline = pauseRequestedAt === undefined ? decisionDeadline : pauseRequestedAt + 75_000;
-              if (performance.now() >= deadline) throw new Error('Observation ended before Tart confirmed suspension');
-              return false;
-            }, 200, 'Observation ended before Tart confirmed suspension', () => pauseRequestedAt !== undefined);
+            while (!confirmed && !failed && !vmExit && !collectorLostBeforeRequest) {
+              const now = performance.now();
+              if (pauseRequestedAt === undefined && now >= decisionDeadline) {
+                throw new Error('Observation ended before a pause was requested');
+              }
+              // A timeout is a status update. Keep the guest and collector alive for a late confirmation.
+              if (pauseRequestedAt !== undefined && state.phase === 'pausing' && now >= pauseRequestedAt + 75_000) {
+                markPauseUnconfirmed();
+              }
+              if (stop && (pauseRequestedAt === undefined || state.phase === 'pause-unconfirmed')) {
+                throw new Error('Session cancelled');
+              }
+              await delay(75);
+            }
           } finally {
             canPause = undefined;
           }

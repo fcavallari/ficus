@@ -77,6 +77,11 @@ def suspend(*_):
         (root / "rejected").touch()
         print("SUSPEND_FAILED request-rejected", flush=True)
         return
+    if os.environ["MOCK_MODE"].startswith("suspend-delayed"):
+        if os.environ["MOCK_MODE"] == "suspend-delayed":
+            print("SUSPEND_UNCONFIRMED timeout", flush=True)
+        while not (root / "confirm-pause").exists():
+            time.sleep(0.02)
     (root / "ended").touch()
     print("SUSPENDED", flush=True)
     sys.exit(0)
@@ -93,6 +98,13 @@ while True:
 
 beforeAll(() => {
   temp = fs.mkdtempSync(path.join(os.tmpdir(), 'lab-yopo-session-'));
+  fs.writeFileSync(path.join(temp, 'pause-clock.mjs'), `
+    import { existsSync } from 'node:fs';
+    import { join } from 'node:path';
+    const now = performance.now.bind(performance);
+    const advance = join(process.env.MOCK_ROOT, 'advance-clock');
+    performance.now = () => now() + (existsSync(advance) ? 210_000 : 0);
+  `);
   fs.writeFileSync(path.join(temp, 'tart'), TART, { mode: 0o700 });
   fs.mkdirSync(path.join(temp, 'lab'));
   fs.writeFileSync(path.join(temp, 'lab', 'lab-net.py'), LAUNCHER);
@@ -115,7 +127,8 @@ interface Call { headers?: http.OutgoingHttpHeaders; body?: string }
 async function start(mode: string) {
   const root = fs.mkdtempSync(path.join(temp, mode + '-'));
   const folder = path.join(root, 'session');
-  const child = spawn(process.execPath, [bundle, folder], {
+  const nodeArgs = mode.startsWith('suspend-delayed') ? ['--import', path.join(temp, 'pause-clock.mjs')] : [];
+  const child = spawn(process.execPath, [...nodeArgs, bundle, folder], {
     env: { ...process.env, LAB_TART: path.join(temp, 'tart'), MOCK_ROOT: root, MOCK_MODE: mode },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -158,7 +171,8 @@ async function start(mode: string) {
     child.kill('SIGTERM');
     return exited;
   };
-  return { folder, descriptor, port, token, call, until, read, calls, finish, stderr: () => stderr };
+  const touch = (name: string) => fs.writeFileSync(path.join(root, name), '');
+  return { folder, descriptor, port, token, call, until, read, calls, finish, touch, stderr: () => stderr };
 }
 
 type Session = Awaited<ReturnType<typeof start>>;
@@ -232,6 +246,48 @@ test('returns to the alert when Tart rejects a pause, and accepts another', asyn
   expect((await s.until('paused', 'failed')).phase).toBe('paused');
   expect(s.read('launcher')).toBe('SIGUSR1\nSIGUSR1\n');
   await s.finish();
+}, 60_000);
+
+test('keeps an unconfirmed guest alive beyond the deadlines and accepts late confirmation', async () => {
+  const s = await start('suspend-delayed');
+  await s.until('ready');
+  expect((await s.call('POST', '/run')).status).toBe(202);
+  await s.until('alert');
+  expect((await s.call('POST', '/pause')).status).toBe(202);
+  await s.until('pause-unconfirmed', 'failed');
+
+  s.touch('advance-clock');
+  // Let the helper's wait loop observe a time beyond both former shutdown deadlines.
+  await new Promise(done => setTimeout(done, 300));
+  expect((await s.call('GET', '/session')).state).toMatchObject({
+    phase: 'pause-unconfirmed', collection: 'active',
+  });
+  expect((await s.call('POST', '/pause')).status).toBe(409);
+  expect(s.read('launcher')).toBe('SIGUSR1\n');
+  expect(deleted(s)).toEqual([]);
+
+  s.touch('confirm-pause');
+  expect(await s.until('paused', 'failed')).toMatchObject({
+    phase: 'paused', vm: 'suspended', collection: 'preserved',
+  });
+  expect(await s.finish()).toBe(0);
+  expect(s.read('launcher')).toBe('SIGUSR1\n');
+  expect(deleted(s)).toEqual([names(s)[1]]);
+  expect(fs.statSync(path.join(s.folder, 'capture.jsonl')).size).toBeGreaterThan(0);
+}, 60_000);
+
+test('lets the operator end an unconfirmed pause', async () => {
+  const s = await start('suspend-delayed-silent');
+  await s.until('ready');
+  expect((await s.call('POST', '/run')).status).toBe(202);
+  await s.until('alert');
+  expect((await s.call('POST', '/pause')).status).toBe(202);
+  // Even when the supervisor is silent, a local timeout makes the pending pause visible.
+  s.touch('advance-clock');
+  expect((await s.until('pause-unconfirmed', 'failed')).phase).toBe('pause-unconfirmed');
+  expect(await s.finish()).toBe(1);
+  expect(s.read('launcher')).toBe('SIGUSR1\nSIGTERM\n');
+  expect(fs.existsSync(s.descriptor)).toBe(false);
 }, 60_000);
 
 test('a failed isolation check blocks Run, stops the launcher and keeps the guest', async () => {
