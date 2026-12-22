@@ -263,6 +263,36 @@ test('returns to the alert when Tart rejects a pause, and accepts another', asyn
   await s.finish();
 }, 60_000);
 
+test('fails and keeps the guest when Run is not requested in time', async () => {
+  // The clock can only be advanced in the suspend-delayed modes.
+  const s = await start('suspend-delayed');
+  await s.until('ready');
+
+  s.touch('advance-clock');
+  const end = await s.until('failed');
+  expect(end.detail).toContain('Observation ended before execution');
+  expect(s.read('launcher'), 'launcher was still running at the deadline').toBe('SIGTERM\n');
+  expect(await s.finish()).toBe(1);
+  const [guest, gateway] = names(s);
+  expect(deleted(s)).toEqual([gateway]);
+  expect(s.stderr()).toContain('Retained guest: ' + guest);
+}, 60_000);
+
+test('fails and keeps the guest when Pause is not requested in time after the alert', async () => {
+  const s = await start('suspend-delayed');
+  await s.until('ready');
+  expect((await s.call('POST', '/run')).status).toBe(202);
+  await s.until('alert');
+
+  s.touch('advance-clock');
+  const end = await s.until('failed');
+  expect(end.detail).toContain('Observation ended before a pause was requested');
+  expect(await s.finish()).toBe(1);
+  const [guest, gateway] = names(s);
+  expect(deleted(s)).toEqual([gateway]);
+  expect(s.stderr()).toContain('Retained guest: ' + guest);
+}, 60_000);
+
 test('keeps an unconfirmed guest alive beyond the deadlines and accepts late confirmation', async () => {
   const s = await start('suspend-delayed');
   await s.until('ready');
