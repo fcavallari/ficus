@@ -9,8 +9,10 @@
     "build:mcp": "vite build -c vite.mcp.config.ts",
     "pretest": "vite build && npm run build:mcp",
     "test": "vitest run",
+    "test:lab": "vitest run -c vitest.lab.config.ts",
     "pack:mcp": "npm run build:mcp && node scripts/pack-mcp.mjs",
-    "build:lab": "vite build -c vite.lab.config.ts"
+    "build:lab": "vite build -c vite.lab.config.ts",
+    "build:observe": "vite build -c vite.observe.config.ts"
   },
   "license": "MIT",
   "type": "module",
