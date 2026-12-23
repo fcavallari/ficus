@@ -40,6 +40,8 @@ The confirmation window defaults to 30 seconds and can be set with `--suspend-ti
 
 ## Run a benign headless observation
 
+A copy that only needs the lab can install just the lab's tools with `npm ci --workspace lab`, which gets vite and vitest without the viewer's and the MCP server's dependencies.
+
 With the disposable pair up on `lab-net.py`'s private cable, run `npm run build:observe`, then call `node dist-observe/lab-observe.mjs GUEST GATEWAY NEW_CAPTURE.jsonl` with the two clone names. The command takes a new capture path and runs a fixed file-creation fixture inside the guest as `nobody`. It requires the lab's configured `eslogger` permissions. Stop and discard the clones through the lab after the observation.
 
 The command checks isolation, records a unique readiness `exec` in the capture, then repeats the isolation and readiness checks before starting the workload. It verifies the gateway and collector again immediately before authorizing the fixture. The fixture creates the same temporary file from an unrelated process and then from a known descendant. Only the descendant produces `alert`. The live observer uses observed `fork` and `exec` edges and full audit-token identity. A missing or out-of-order edge can reduce attribution. The summary reports capture gaps and invalid records.
