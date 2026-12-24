@@ -22,22 +22,35 @@ function idsOf(t: Json): Ids | null {
   return { ruid: t.ruid, euid: t.euid, rgid: t.rgid, egid: t.egid };
 }
 
+/**
+ * A text field as recorded, or null when absent. Any other type throws, so parseLine counts the record as bad: the model
+ * and the rules use these as strings, and one malformed record must not stop the whole capture from loading.
+ */
+function text(v: Json): string | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== 'string') throw new Error('not a string');
+  return v;
+}
+const texts = (v: Json): string[] => (Array.isArray(v) ? v.map(x => text(x) ?? '') : []);
+/** A numeric field, or `none` when absent or of another type. */
+const num = <T>(v: Json, none: T): number | T => (typeof v === 'number' ? v : none);
+
 function procInfo(p: Json): ProcInfo {
   const token = tokenOf(p.audit_token);
   if (token === null) throw new Error('process without audit_token');
   return {
     token,
     pid: p.audit_token.pid,
-    path: p.executable?.path ?? null,
-    signingId: p.signing_id ?? null,
-    teamId: p.team_id ?? null,
+    path: text(p.executable?.path),
+    signingId: text(p.signing_id),
+    teamId: text(p.team_id),
     isPlatform: p.is_platform_binary === true,
-    csFlags: p.codesigning_flags ?? 0,
-    ppid: p.ppid ?? null,
-    originalPpid: p.original_ppid ?? null,
+    csFlags: num(p.codesigning_flags, 0),
+    ppid: num(p.ppid, null),
+    originalPpid: num(p.original_ppid, null),
     parentToken: tokenOf(p.parent_audit_token),
     responsibleToken: tokenOf(p.responsible_audit_token),
-    startTime: p.start_time ?? null,
+    startTime: text(p.start_time),
     ids: idsOf(p.audit_token),
   };
 }
@@ -45,11 +58,12 @@ function procInfo(p: Json): ProcInfo {
 /** create/rename destination: existing_file.path, else new_path.dir.path + '/' + filename. */
 function destPath(d: Json): string | undefined {
   if (!d) return undefined;
-  if (d.existing_file?.path) return d.existing_file.path;
+  const existing = text(d.existing_file?.path);
+  if (existing) return existing;
   const np = d.new_path;
   if (np?.dir?.path != null && np.filename != null) {
-    const dir: string = np.dir.path;
-    return (dir.endsWith('/') ? dir : dir + '/') + np.filename;
+    const dir = text(np.dir.path)!;
+    return (dir.endsWith('/') ? dir : dir + '/') + text(np.filename);
   }
   return undefined;
 }
@@ -80,11 +94,11 @@ function btmInfo(e: Json): BtmInfo {
   const instigator = optProcInfo(e.instigator);
   const app = optProcInfo(e.app);
   const itemType = e.item?.item_type;
-  const appPath = fileUrlToPath(e.item?.app_url ?? null);
+  const appPath = fileUrlToPath(text(e.item?.app_url));
   return {
     // A relative item URL is relative to the app's, as the executable path is; resolved once here so every screen and rule sees one path.
-    plistPath: resolveAgainstApp(fileUrlToPath(e.item?.item_url ?? null), appPath),
-    executablePath: e.executable_path ?? null,
+    plistPath: resolveAgainstApp(fileUrlToPath(text(e.item?.item_url)), appPath),
+    executablePath: text(e.executable_path),
     appPath,
     itemType: typeof itemType === 'number' ? itemType : null,
     instigator,
@@ -102,11 +116,11 @@ function normalize(o: Json): NormEvent {
   const closeWrite = rawType === 'close' && e.modified === true;
   const kind = closeWrite ? 'write' : KIND_BY_KEY.get(rawType) ?? 'other';
   const ev: NormEvent = {
-    seq: o.global_seq_num ?? 0,
-    time: o.time ?? '',
+    seq: num(o.global_seq_num, 0),
+    time: text(o.time) ?? '',
     kind,
     rawType,
-    version: o.version ?? 0,
+    version: num(o.version, 0),
     proc: procInfo(o.process),
   };
   if (typeof o.telemetry_version === 'string' && typeof o.mach_time === 'number') ev.machTime = o.mach_time;
@@ -117,37 +131,37 @@ function normalize(o: Json): NormEvent {
       break;
     case 'exec': {
       ev.target = procInfo(e.target);
-      ev.args = Array.isArray(e.args) ? e.args : [];
-      ev.cwd = e.cwd?.path ?? null;
-      ev.env = Array.isArray(e.env) ? e.env : [];
+      ev.args = texts(e.args);
+      ev.cwd = text(e.cwd?.path);
+      ev.env = texts(e.env);
       ev.stdinIsPipe = Array.isArray(e.fds)
         ? e.fds.some((f: Json) => f.fd === 0 && 'pipe' in f)
         : null;
       ev.stdinIsSocket = Array.isArray(e.fds)
         ? e.fds.some((f: Json) => f.fd === 0 && f.fdtype === 2)
         : null;
-      ev.script = e.script?.path ?? null;
+      ev.script = text(e.script?.path);
       break;
     }
     case 'create':
       ev.path = destPath(e.destination);
       break;
     case 'rename':
-      ev.path = e.source?.path;
+      ev.path = text(e.source?.path) ?? undefined;
       ev.toPath = destPath(e.destination);
       break;
     case 'copy':
-      ev.path = e.source?.path;
+      ev.path = text(e.source?.path) ?? undefined;
       ev.toPath = copyDest(e);
       break;
     case 'unlink':
     case 'write':
-      ev.path = e.target?.path;
+      ev.path = text(e.target?.path) ?? undefined;
       if (closeWrite) ev.viaClose = true;
       break;
     case 'setextattr':
-      ev.path = e.target?.path;
-      ev.xattr = e.extattr;
+      ev.path = text(e.target?.path) ?? undefined;
+      ev.xattr = text(e.extattr) ?? undefined;
       break;
     case 'btm_add':
     case 'btm_remove':
