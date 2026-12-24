@@ -186,6 +186,13 @@ export function readsStdin(lang: PipeLang, a: string[]): boolean {
         continue;
       }
       if (lang.stdinFlag !== '' && letters.includes(lang.stdinFlag)) return true;
+      // An option in a cluster takes its value from the next argument: `bash -euo pipefail` (in a shell every o does, and
+      // the letters go on), `python3 -uX dev` (elsewhere the first such letter ends the cluster).
+      if (lang.stdinFlag !== '') i += [...letters].filter(ch => lang.valueOpts.includes(x[0]! + ch)).length;
+      else {
+        const at = [...letters].findIndex(ch => valueLetters.includes(ch));
+        if (at === letters.length - 1 && lang.valueOpts.includes(`-${letters[at]}`)) i++;
+      }
       continue;
     }
     return false;                                                       // a script file
