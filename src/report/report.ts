@@ -153,13 +153,46 @@ class SecretIndex {
   // keys keep the buckets small where many arguments share a prefix (`/Users/name/...`).
   private static readonly KEYS = [32, 16, 8, MIN_REDACTED];
   private readonly tiers = SecretIndex.KEYS.map(() => new Map<string, string[]>());
+  private readonly args: string[];
+  private sorted: string[] | null = null;
   constructor(m: CaptureModel, kept: Set<string>) {
-    for (const a of secretArgs([...m.processes.values()].flatMap(p => p.images), kept)) {
+    this.args = secretArgs([...m.processes.values()].flatMap(p => p.images), kept);
+    for (const a of this.args) {
       const t = SecretIndex.KEYS.findIndex(k => a.length >= k);
       const key = a.slice(0, SecretIndex.KEYS[t]);
       const bucket = this.tiers[t]!.get(key);
       if (bucket) bucket.push(a); else this.tiers[t]!.set(key, [a]);
     }
+  }
+
+  /** True when `start` is how some argument begins. */
+  private begins(start: string): boolean {
+    const args = this.sorted ??= [...this.args].sort(cmp);
+    let lo = 0;
+    let hi = args.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (args[mid]! < start) lo = mid + 1; else hi = mid;
+    }
+    return args[lo]?.startsWith(start) ?? false;
+  }
+
+  /**
+   * `text` with each argument a rule cut short replaced: the first piece that runs up to a `…` and is how an argument
+   * begins. Run before `redact`, which could replace a word inside the piece and leave the rest unrecognisable.
+   */
+  redactCut(text: string): string {
+    const parts = text.split('…');
+    for (let i = 0; i < parts.length - 1; i++) {
+      const part = parts[i]!;
+      for (let pos = 0; pos <= part.length - MIN_REDACTED; pos++) {
+        if ((pos === 0 || STARTS_AFTER.test(part[pos - 1]!)) && this.begins(part.slice(pos))) {
+          parts[i] = part.slice(0, pos) + REDACTED;
+          break;
+        }
+      }
+    }
+    return parts.join('…');
   }
 
   /** `text` with each whole argument replaced, the longest one where several start at the same place. */
@@ -223,7 +256,8 @@ class CaptureRows {
 
   /**
    * A finding as the report shows it. Redacting, its evidence loses every command line it quotes: first the exact
-   * `cmdline` text of the finding's image (so a line the evidence limit cut short is matched as cut), then any other
+   * `cmdline` text of the finding's image (so a line the evidence limit cut short is matched as cut), then any argument
+   * of any process that a rule cut short, then any other
    * argument of the process, as typed or resolved against its working directory, that is not also a kept value, and
    * last any such argument of another process where it stands whole: evidence also quotes a parent, a sibling or a
    * writer (clickfix-paste-chain quotes the helper beside the reader, `openssl enc -d -pass pass:…` among them).
@@ -235,10 +269,11 @@ class CaptureRows {
     const img = p && f.imgIndex !== null ? p.images[f.imgIndex] : undefined;
     if (img?.args) e = e.split(cmdline(img)).join(cmdline({ ...img, args: redactArgv(img.args) }));
     this.kept ??= keptValues(this.m);
+    this.secrets ??= new SecretIndex(this.m, this.kept);
+    e = this.secrets.redactCut(e);
     // The process's own arguments wherever they occur, so one the evidence limit cut short is still removed.
     const own = p ? secretArgs(p.images, this.kept).sort((a, b) => b.length - a.length) : [];
     for (const a of own) e = e.split(a).join(REDACTED);
-    this.secrets ??= new SecretIndex(this.m, this.kept);
     return { ...out, evidence: this.secrets.redact(e) };
   }
 
