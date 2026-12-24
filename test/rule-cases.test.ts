@@ -508,6 +508,18 @@ describe('security settings, download flags, launch dirs, persistence wording, r
         ['/usr/bin/python3', ['python3', '-h']]] as [string, string[]][])
         expect(fires(path, args), args.join(' ')).toBe(false);
     });
+    test('an option inside a cluster takes the next argument as its value, not as a script', () => {
+      for (const args of [['bash', '-euo', 'pipefail'], ['bash', '-eo', 'pipefail', '-s'], ['bash', '-eo', 'pipefail', '-'],
+        ['bash', '-eO', 'extglob'], ['bash', '-oeo', 'pipefail', 'errexit'], ['bash', '+eo', 'posix']])
+        expect(fires('/bin/bash', args), args.join(' ')).toBe(true);
+      expect(fires('/bin/zsh', ['zsh', '-euo', 'pipefail'])).toBe(true);
+      expect(fires('/usr/bin/python3', ['python3', '-uX', 'dev'])).toBe(true);
+      // A script after the value is still a script.
+      expect(fires('/bin/bash', ['bash', '-euo', 'pipefail', 'x.sh'])).toBe(false);
+      expect(fires('/bin/bash', ['bash', '-eu', 'x.sh'])).toBe(false);
+      expect(fires('/bin/bash', ['bash', '-euo', 'pipefail', '-c', 'ls'])).toBe(false);
+      expect(fires('/usr/bin/python3', ['python3', '-uX', 'dev', 'x.py'])).toBe(false);
+    });
     test('unknown long options do not make it fire', () => {
       expect(fires('/usr/bin/python3', ['python3', '--something'])).toBe(false);
       expect(fires('/usr/bin/ruby', ['ruby', '--yjit'])).toBe(false);

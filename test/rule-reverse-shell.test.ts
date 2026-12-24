@@ -35,6 +35,10 @@ describe('reverse-shell: socket on stdin', () => {
     expect(f[0]!.evidence).toContain('socket');
   });
 
+  test('bash -euo pipefail with socket stdin is high', () => {
+    expect(hits(alone(child('/bin/bash', ['bash', '-euo', 'pipefail'], SOCKET))).map(f => f.severity)).toEqual(['high']);
+  });
+
   test('python3 - with socket stdin is high, T1059.006', () => {
     const f = hits(alone(child('/usr/bin/python3', ['python3', '-'], SOCKET)));
     expect(f).toHaveLength(1);

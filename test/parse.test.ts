@@ -1,4 +1,5 @@
 import { expect, test } from 'vitest';
+import { loadCapture } from '../src/ingest/load';
 import { parseLine } from '../src/model/parse';
 import type { NormEvent } from '../src/model/types';
 import { basename, fileUrlToPath, normPath } from '../src/model/util';
@@ -221,4 +222,27 @@ test('close not modified is other', () => {
   const ev = parsed(rawWith('other', o => { o.event = closeEvent(false); }));
   expect(ev.kind).toBe('other');
   expect(ev.path).toBeUndefined();
+});
+
+test('a field of the wrong type makes its record bad, and the rest of the capture still loads', async () => {
+  const good = readLines('synthetic-lab.jsonl');
+  const proc = { audit_token: { pid: 1, pidversion: 2 } };
+  const other = (event: object) => rawWith('other', o => { o.process = proc; o.event = event; });
+  const bad: Record<string, string> = {
+    'an argument': rawWith('exec', o => { o.event.exec.args = ['curl', 5]; }),
+    'an environment entry': rawWith('exec', o => { o.event.exec.env = [{}]; }),
+    'the program path': rawWith('exec', o => { o.event.exec.target.executable.path = 7; }),
+    'the signing ID': rawWith('exec', o => { o.event.exec.target.signing_id = 7; }),
+    'the working directory': rawWith('exec', o => { o.event.exec.cwd = { path: 7 }; }),
+    'the time': rawWith('exec', o => { o.time = 5; }),
+    'a created path': other({ create: { destination: { existing_file: { path: 9 } } } }),
+    'a new file name': other({ create: { destination: { new_path: { dir: { path: '/tmp' }, filename: 9 } } } }),
+    'a renamed path': other({ rename: { source: { path: 9 }, destination: { existing_file: { path: '/a' } } } }),
+    'a launch item program': other({ btm_launch_item_add: { executable_path: 9 } }),
+  };
+  for (const [what, line] of Object.entries(bad)) expect(parseLine(line), what).toBe('bad');
+  const whole = await loadCapture(new Blob([good.join('\n')]));
+  const mixed = await loadCapture(new Blob([[...good, ...Object.values(bad)].join('\n')]));
+  expect(mixed.model.stats.badLines).toBe(Object.keys(bad).length);
+  expect(mixed.analysis.queue.map(q => q.key)).toEqual(whole.analysis.queue.map(q => q.key));
 });
