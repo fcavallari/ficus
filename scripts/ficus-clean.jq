@@ -450,14 +450,19 @@ def WRAPPER_OPTIONS: {
   # caffeinate -t secs -w pid; arch -arch name -e VAR=value -d VAR (-arm64, -x86_64, -i386 are flags); builtin.
   "caffeinate": {short: "tw", long: {}},
   "arch": {short: "de", long: {"-arch": true}},
-  "builtin": {short: "", long: {}}
+  "builtin": {short: "", long: {}},
+  "stdbuf": {short: "ioe", long: {"--input": true, "--output": true, "--error": true}},
+  # Shell words a command follows directly: if curl …, do mysql …, { curl …; }, ! curl …, eval curl ….
+  "if": {short: "", long: {}}, "then": {short: "", long: {}}, "elif": {short: "", long: {}}, "else": {short: "", long: {}},
+  "while": {short: "", long: {}}, "until": {short: "", long: {}}, "do": {short: "", long: {}},
+  "{": {short: "", long: {}}, "!": {short: "", long: {}}, "eval": {short: "", long: {}}
 };
 # True when $o, an option of the wrapper $wrap, takes the next word as its value.
 def wrapper_value_option($wrap; $o):
   WRAPPER_OPTIONS[$wrap] as $spec
   | $spec.long[$o] == true or (($o | test("^-[A-Za-z]+$")) and ($spec.short | contains($o[-1:])));
 # The wrappers as a regex, each with options that may take a value.
-def WRAPPER_RE: "(?:(?:" + (WRAPPER_OPTIONS | keys | join("|")) + ")(?:\\s+-\\S+(?:\\s+[^\\s;&|()`-]\\S*)?)*\\s+)*";
+def WRAPPER_RE: "(?:(?:" + (WRAPPER_OPTIONS | keys | map(gsub("(?<c>[{!])"; "\\\(.c)")) | join("|")) + ")(?:\\s+-\\S+(?:\\s+[^\\s;&|()`-]\\S*)?)*\\s+)*";
 def COMMAND_BEFORE($progs):
   "(?:^|[;&|(`\\n\"'])\\s*" + WRAPPER_RE + "(?:[^\\s;&|()`\"']*/)?(?:" + $progs + ")\\s[^;&|()`\\n]*$";
 def LOGIN_PROGRAMS: SSH_FAMILY | keys | join("|");
@@ -1156,10 +1161,13 @@ def SHELL_WORD: "^(?:[^=\\s]*/)?(?:sh|bash|zsh|dash|ksh|csh|tcsh|fish|su)$";
 def LOGIN_SHELL_WORD: "^(?:[^=\\s]*/)?-?(?:sh|bash|zsh|dash|ksh|csh|tcsh|fish|su)$";
 # A shell's options that take the next argument as their value (bash -o pipefail -c …).
 def SHELL_VALUE_OPTIONS: {"-o": true, "+o": true, "-O": true, "+O": true, "--rcfile": true, "--init-file": true};
+# True when the shell option $o takes the next argument as its value: SHELL_VALUE_OPTIONS, or a cluster with o in it (-euo).
+def shell_value_option($o): SHELL_VALUE_OPTIONS[$o] == true or ($o | test("^[-+][A-Za-z]*o[A-Za-z]*$"));
 # True when argv[$i] is shell code, where a space ends a word and relative names are files: ssh's remote command ($cmd:
 # ssh_command_index, null for other programs), or the value of -c or of a cluster ending in c (-lc, -xc) when a shell
 # comes before it in argv, whatever runs that shell (sh -c, sudo sh -c, env -i bash --noprofile -c, xargs sh -c,
-# su - root -c), with only the shell's options between the two: in `bash deploy.sh -c X` the -c is the script's own
+# su - root -c), with only the shell's options between the two, or the first argument after options that hold a c
+# anywhere (sh -ce, bash -c -x, bash -ceo pipefail): in `bash deploy.sh -c X` the -c is the script's own
 # option and X a single value. su takes an account name there, so anything may stand between su and -c.
 def shell_text($args; $i; $cmd):
   ($cmd != null and $i >= $cmd)
@@ -1170,7 +1178,15 @@ def shell_text($args; $i; $cmd):
                 and (($args[$j] | test(if $j == 0 then "(?:^|/)-?su$" else "(?:^|/)su$" end))
                      or all(range($j + 1; $i - 1);
                             ($args[.] | type) == "string"
-                            and (($args[.] | test("^[-+]")) or SHELL_VALUE_OPTIONS[$args[. - 1] | tostring] == true)))));
+                            and (($args[.] | test("^[-+]")) or SHELL_VALUE_OPTIONS[$args[. - 1] | tostring] == true)))))
+  or (($args[$i] | type) == "string" and ($args[$i] | test("^[-+]") | not)
+      and (shell_value_option($args[$i - 1] | tostring) | not)
+      and any(range(0; $i - 1);
+              . as $j
+              | ($args[$j] | type) == "string" and ($args[$j] | test(if $j == 0 then LOGIN_SHELL_WORD else SHELL_WORD end))
+                and any(range($j + 1; $i); ($args[.] | tostring) | test("^-[A-Za-z]*c[A-Za-z]*$"))
+                and all(range($j + 1; $i);
+                        ($args[.] | tostring | test("^[-+]")) or (. > $j + 1 and shell_value_option($args[. - 1] | tostring)))));
 # True when argv[$i] is code of any kind: shell code ($sh: shell_text), or the value of a code option of another
 # program that runs code (code_value: python -c, perl -e, osascript -e, node --eval …).
 def code_arg($prog; $args; $i; $sh):
@@ -1281,8 +1297,12 @@ def clean_net_word($kind; $w):
     | if $c == null then {v: $w, s: .} else clean_host($c.h; true) | .v = ($c.u // "") + .v end
   else clean_host($w; false) end;
 
-# Shell code as words (a quoted string is part of its word) and separators, for code_urls.
-def CODE_WORDS: "(?:\"(?:\\\\.|[^\"\\\\])*\"|'[^']*'|\\\\.|[^\\s\"'`;|&<>()])+|[;|&()`\\n]+|[<>]+";
+# Shell code as words (a quoted string is part of its word), redirections (>, 2>&1's >&, &>) and separators, for
+# code_urls and code_secrets. A backslash at the end of a line joins it to the next: inside a word it is part of the
+# word (shell_unquote drops it), and between words it is a token of its own (CONTINUATION), which separates nothing.
+def CODE_WORDS: "(?!\\\\\\n)(?:\"(?:\\\\[\\s\\S]|[^\"\\\\])*\"|'[^']*'|\\\\[\\s\\S]|[^\\s\"'`;|&<>()])+|\\\\\\n|&?[<>]+[&|]?|[;|&()`\\n]+";
+def CONTINUATION: "\\\n";
+def REDIRECTION: "^&?[<>]";
 # A word without its quotes, when it is all one quoted string or has no quotes or backslashes; else null.
 def plain_word:
   if test("^\"[^\"\\\\]*\"$") or test("^'[^']*'$") then .[1:-1]
@@ -1297,8 +1317,11 @@ def code_urls_from($str; $n0):
   ($str | contains("\u0001") | not) as $tok
   | reduce ($str | match(CODE_WORDS; "g")) as $m ({s: ., out: "", at: 0, cmd: null, prev: "", prot: [], wrap: null, skipv: false, dur: false};
     $m.string as $w
-    | if ($w | test("^[;|&()`\n]")) then .cmd = null | .prev = "" | .wrap = null | .skipv = false | .dur = false
-      elif ($w | test("^[<>]")) then .prev = $w
+    | if $w == CONTINUATION then .
+      elif ($w | test(REDIRECTION)) then
+        # Before the command its file is skipped (2>/dev/null curl …), and a number read as the command was its descriptor.
+        (if .cmd != null and (.cmd | test("^[0-9]+$")) then .cmd = null else . end) | .prev = $w | if .cmd == null then .skipv = true else . end
+      elif ($w | test("^[;|&()`\n]")) then .cmd = null | .prev = "" | .wrap = null | .skipv = false | .dur = false
       elif .cmd == null then
         # Before the command: assignments, wrappers, their options and option values, timeout's duration.
         if .skipv then .skipv = false
@@ -1310,7 +1333,7 @@ def code_urls_from($str; $n0):
       else
         ($w | plain_word) as $u
         # A scheme URL is cleaned already (URL_RE).
-        | if (.cmd == "curl" or .cmd == "wget") and $u != null and ($u | contains("://") | not) and (.prev | test("^[<>]") | not)
+        | if (.cmd == "curl" or .cmd == "wget") and $u != null and ($u | contains("://") | not) and (.prev | test(REDIRECTION) | not)
              and (.cmd as $c | .prev as $pv | $c | url_position($c; $pv; $u)) then
             (.s | clean_url($u)) as $r
             | (if $tok then "\u0001\($n0 + (.prot | length))\u0001" else $r.v end) as $put
@@ -1415,14 +1438,15 @@ def pre_test($str; $ent):
     end;
 
 # Names that look secret, in NAME=value arguments, assignments, environment entries and headers.
-def SECRET_NAME: "(?i)password|passwd|token|secret|api_?key|auth|credential";
+# MYSQL_PWD and DB_PASS count, PWD and OLDPWD (folders) do not.
+def SECRET_NAME: "(?i)password|passwd|passphrase|token|secret|api_?key|auth|credential|_pwd$|(?:^|_)pass$";
 def SECRET_HEADER: "(?i)auth|cookie|password|passwd|token|secret|api[-_]?key|credential";
 # Options whose value is a secret, for any program, with one dash or two, the secret word ending the name in any case:
 # --password, --http-password, --access-token, --api-key, -password, -adminPassword, -newPassword, -apiKey … (not
-# --password-stdin, --token-file or -passwordHint). Matched with "i".
-def SECRET_LONG: "^--?[A-Za-z0-9_-]*(?:password|passwd|token|secret|api[-_]?key)$";
+# --password-stdin, --token-file or -passwordHint), and --passphrase, --secret-key, --pass and --db-pass. Matched with "i".
+def SECRET_LONG: "^--?(?:[A-Za-z0-9_-]*(?:password|passwd|passphrase|token|secret|(?:api|secret|secret[-_]?access)[-_]?key)|(?:[A-Za-z0-9_-]*[-_])?pass)$";
 # A cheap test before the generic options are looked at: one regex over the whole command.
-def SECRET_WORDS: "(?i)pass|token|secret|api.?key|auth|credential";
+def SECRET_WORDS: "(?i)pass|pwd|token|secret|api.?key|auth|credential";
 def secret_assignment: test("^[A-Za-z_][A-Za-z0-9_]*=.") and (.[:index("=")] | test(SECRET_NAME));
 
 # An edit: {i: the index in the command, v: its new value}.
@@ -1504,13 +1528,13 @@ def curl_edits($a):
 
 # Other programs' password options: a value after the option (next) or attached to it (attached: -pSECRET). sshpass
 # runs a command after its own options (until: the options that take a value): that command's -p is its own (ssh -p
-# 2222), and it is read as a command too (command_secrets).
+# 2222), and it is read as a command too (command_secrets). cluster: the option at the end of other letters (unzip -oP SECRET).
 def MYSQL_FAMILY: {"mysql": true, "mysqldump": true, "mysqladmin": true, "mysqlimport": true, "mysqlshow": true, "mysqlcheck": true,
                    "mysqlpump": true, "mysqlsh": true, "mariadb": true, "mariadb-dump": true, "mariadb-admin": true};
 def SECRET_OPTIONS($prog):
   if MYSQL_FAMILY[$prog] or $prog == "7z" or $prog == "7za" or $prog == "7zz" then {attached: "-p", next: {}}
   elif $prog == "sshpass" then {attached: "-p", next: {"-p": true}, until: {"-p": true, "-f": true, "-d": true, "-P": true}}
-  elif $prog == "zip" or $prog == "unzip" then {attached: "-P", next: {"-P": true}}
+  elif $prog == "zip" or $prog == "unzip" then {attached: "-P", next: {"-P": true}, cluster: "^-[A-Za-z]+?P"}
   elif $prog == "openssl" then {attached: null, next: {"-pass": true, "-passin": true, "-passout": true, "-k": true}}
   else null end;
 # The index of the command a program like sshpass runs: the first word after its options and their values.
@@ -1525,6 +1549,9 @@ def option_edits($a; $spec):
   | [ range(1; $end) as $j | $a[$j] as $x | select($x | type == "string")
     | if $spec.next[$x] and $j + 1 < $end then {i: ($j + 1), v: REDACTED}
       elif $spec.attached != null and ($x | startswith($spec.attached)) and ($x | length) > 2 then {i: $j, v: ($spec.attached + REDACTED)}
+      elif $spec.cluster != null and ($x | test($spec.cluster)) then
+        ($x | match($spec.cluster).length) as $n
+        | if $n < ($x | length) then {i: $j, v: ($x[:$n] + REDACTED)} elif $j + 1 < $end then {i: ($j + 1), v: REDACTED} else empty end
       else empty end ];
 
 # The recognised credentials in a command ($a[0] is its program, $prog that program's name) redacted, in place: the
@@ -1536,7 +1563,7 @@ def redact_args($a; $prog):
   | if $ed == [] then {v: $a, s: .}
     else . as $st
       | (reduce $ed[] as $d ({a: $a, n: 0, done: {}};
-           if .done[$d.i | tostring] then . else .a[$d.i] = $d.v | .n += 1 | .done[$d.i | tostring] = true end)) as $r
+           if .done[$d.i | tostring] or .a[$d.i] == $d.v then . else .a[$d.i] = $d.v | .n += 1 | .done[$d.i | tostring] = true end)) as $r
       | {v: $r.a, s: ($st | .stats.redacted += $r.n)}
     end;
 
@@ -1603,6 +1630,9 @@ def generic_secrets($x):
   generic_edits($x; 0; false; true) as $ed
   | if $ed == [] then {v: $x, s: .}
     else .stats.redacted += ($ed | map(.i) | unique | length) | {v: (reduce $ed[] as $d ($x; .[$d.i] = $d.v)), s: .} end;
+# Programs whose credential options are known. One named after another program (find … -exec curl -u …, launchctl asuser
+# 501 curl …, docker exec db mysql -p…) is read as a command of its own, whatever runs it.
+def CREDENTIAL_PROGRAM: MYSQL_FAMILY[.] or SECRET_OPTIONS(.) != null or . == "curl" or . == "wget" or . == "dscl" or . == "security";
 def command_secrets($w):
   (($w[0] // "") | split("/") | last // "") as $p0
   | (if WRAPPER_OPTIONS[$p0] != null or ($p0 | test("^[A-Za-z_][A-Za-z0-9_]*=")) then command_at($w; 0) else 0 end) as $k
@@ -1610,10 +1640,12 @@ def command_secrets($w):
     else
       (($w[$k] // "") | split("/") | last // "") as $prog
       | redact_args($w[$k:]; $prog) as $r0
-      # The command sshpass runs.
+      # The command sshpass runs, or one named further on.
       | (SECRET_OPTIONS($prog).until // null) as $u
-      | ($r0 | if $u == null then . else wrapped_at($r0.v; $u) as $c
-           | if $c == null then . else .v as $v | .s | command_secrets($v[$c:]) | .v = $v[:$c] + .v end end) as $r
+      | ($r0 | (if $u != null then wrapped_at($r0.v; $u)
+                elif $prog | CREDENTIAL_PROGRAM then null
+                else first(range(1; $r0.v | length) | select(($r0.v[.] // "") | split("/") | last // "" | CREDENTIAL_PROGRAM)) // null end) as $c
+           | if $c == null then . else .v as $v | .s | command_secrets($v[$c:]) | .v = $v[:$c] + .v end) as $r
       | ($r.s | map_data($r.v; $prog)) as $d
       | (if $k == 0 then {v: [], s: $d.s} else $d.s | generic_secrets($w[:$k]) end) as $h
       | {v: ($h.v + $d.v), s: $h.s}
@@ -1649,12 +1681,14 @@ def code_maybe:
   or contains("mariadb") or contains("sshpass") or contains("zip") or contains("7z") or contains("openssl")
   # A one-dash secret option (-token, -apiKey, -passwd): SECRET_LONG.
   or contains("oken") or contains("OKEN") or contains("ecret") or contains("ECRET") or contains("Key") or contains("key")
-  or contains("KEY") or contains("asswd") or contains("ASSW");
-# A word of shell code as the shell reads it: '…' as it is, "…" with \" \\ \$ \` undone, \x outside quotes as x.
+  or contains("KEY") or contains("asswd") or contains("ASSW")
+  or contains("assphrase");
+# A word of shell code as the shell reads it: '…' as it is, "…" with \" \\ \$ \` undone, \x outside quotes as x, and a
+# backslash at the end of a line gone with its newline.
 def SHELL_PIECE: "'([^']*)'|\"((?:\\\\[\\s\\S]|[^\"\\\\])*)\"|\\\\([\\s\\S])|([^'\"\\\\]+)|([\\s\\S])";
 def shell_unquote:
-  [scan(SHELL_PIECE) | if .[0] != null then .[0] elif .[1] != null then .[1] | gsub("\\\\(?<c>[\"\\\\$`\n])"; .c)
-                       else .[2] // .[3] // .[4] end] | join("");
+  [scan(SHELL_PIECE) | if .[0] != null then .[0] elif .[1] != null then .[1] | gsub("\\\\(?:\n|(?<c>[\"\\\\$`]))"; .c // "")
+                       elif .[2] == "\n" then "" else .[2] // .[3] // .[4] end] | join("");
 # A value written back as one shell word: as it is when nothing in it is special to the shell, else in '…'.
 def shell_quote: if test("^[^\\s'\"\\\\$`;&|<>()*?\\[\\]{}#~]*$") then . else "'" + gsub("'"; "'\\''") + "'" end;
 def CODE_SEPARATORS: {";": true, "|": true, "&": true, "(": true, ")": true, "`": true, "\n": true};
@@ -1674,8 +1708,12 @@ def code_secrets($str0):
     | .stats.redacted += $ap
     | (reduce ($str | match(CODE_WORDS; "g")) as $m ({cmds: [], cur: [], redir: false};
        $m.string[:1] as $c
-       | if CODE_SEPARATORS[$c] then .cmds += [.cur] | .cur = [] | .redir = false
-         elif $c == "<" or $c == ">" then .redir = true
+       | if $m.string == CONTINUATION then .
+         elif ($m.string | test(REDIRECTION)) then
+           # The number before it (2> …) is its descriptor, not a word of the command.
+           .redir = true | (.cur[-1] // null) as $l
+           | if $l != null and ($l.string | test("^[0-9]+$")) and $l.offset + $l.length == $m.offset then .cur |= .[:-1] else . end
+         elif CODE_SEPARATORS[$c] then .cmds += [.cur] | .cur = [] | .redir = false
          elif .redir then .redir = false
          else .cur += [$m] end)
      | .cmds + [.cur] | map(select(length > 0))) as $cmds
