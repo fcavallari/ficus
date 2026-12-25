@@ -101,7 +101,8 @@ const until = async (cond: () => boolean, ms = 8000) => {
   while (!cond() && Date.now() < end) await new Promise(r => setTimeout(r, 50));
 };
 
-describe('lab/lab-net.py', () => {
+// Each test starts Python processes and some wait a second or two; `until` alone waits up to 8 s: allow for a loaded machine.
+describe('lab/lab-net.py', { timeout: 30_000 }, () => {
   test('parses under python3', () => {
     // Compile in memory: py_compile would leave a __pycache__ folder next to the launcher.
     const code = 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")';

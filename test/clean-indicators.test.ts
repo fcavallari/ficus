@@ -12,7 +12,7 @@ import { DATA, PROGRAM, withBlock } from '../scripts/gen-clean-indicators.mjs';
 import { esCreate, esExec, esProc } from './clean-fixture';
 import { findingSignature } from './helpers';
 
-/** The cleaner on `input`, as test/clean-script.test.ts runs it: no local seeds, a key folder of its own. */
+/** The cleaner on `input`, as test/clean-helpers.ts runs it: no local seeds, a key folder of its own. */
 function runClean(input: string): { out: string; stderr: string; status: number } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clean-ind-'));
   try {
