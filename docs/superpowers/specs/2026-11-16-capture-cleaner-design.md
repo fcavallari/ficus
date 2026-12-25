@@ -174,7 +174,7 @@ Measured before writing this design, on 3,000 events from a real capture (about 
 
 ## Testing
 
-In `test/clean-script.test.ts`, running the script with `/bin/bash` (bash 3.2) and `/usr/bin/jq`; the suite skips where `/usr/bin/jq` is missing. Seeds come from a `-S` file and a test-only environment variable stops the script reading this Mac's accounts (like `GAMELEIRA_LAB_FAKE_UID` in the lab script), so results do not depend on the machine.
+In `test/clean-*.test.ts` (shared helpers in `test/clean-helpers.ts`), running the script with `/bin/bash` (bash 3.2) and `/usr/bin/jq`; the suite skips where `/usr/bin/jq` is missing. Seeds come from a `-S` file and a test-only environment variable stops the script reading this Mac's accounts (like `GAMELEIRA_LAB_FAKE_UID` in the lab script), so results do not depend on the machine.
 
 - **Same findings.** For `test/fixtures/synthetic-lab.jsonl` (user `alice`), for `gameleira-lab.sh synthetic` output (user `learner`, sets off every rule), and for the real captures from `test/fixtures.ts` when present (`realDescribe`): build the model from raw and cleaned, run the rule engine, and compare per pid: rule ids, severities and queue status (queued, burst, in-chain, context).
 - **Program names under home.** A fixture with a pipe into `~/.pyenv/shims/python3`, a `node` under `~/.nvm`, Homebrew under home, and a dropper in `~/Downloads`: same findings raw and cleaned, and the program names are still there. (None of the existing fixtures runs a program from a home folder outside `~/Library` and `.app` bundles.)

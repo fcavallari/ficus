@@ -130,7 +130,7 @@ def KEEP: {
 # launchctl subcommands, the security subcommands and trust results, csrutil and networksetup words, osascript's
 # dialog words, dscl's authonly, the quarantine attribute, openssl's digests, and the keychain service, browser
 # account and wallet names (SAFE_STORAGE, BROWSER_ACCOUNT, WALLET). When a rule starts looking for a new word, add it
-# here; the test 'words the rules look for stay outside paths' in test/clean-script.test.ts checks a sample, and
+# here; the test 'words the rules look for stay outside paths' in test/clean-text.test.ts checks a sample, and
 # takes RECON_TOOLS and SHELLS from rules.ts itself. KEEP's names and the programs that ran (state.keep) count too.
 def PROTECTED: {
   "sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "csh": true, "tcsh": true, "osascript": true,
