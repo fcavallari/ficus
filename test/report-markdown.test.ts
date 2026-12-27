@@ -3,6 +3,7 @@ import { buildModel } from '../src/model/builder';
 import { reportMarkdown, text } from '../src/report/markdown';
 import { buildReport, type Report, type ReportRow } from '../src/report/report';
 import { readLines } from './fixtures';
+import { children, world } from './group-fixture';
 import { procByPid, queued } from './helpers';
 import { GEN, input, lab, verdict } from './report-fixture';
 
@@ -30,6 +31,44 @@ test('the Markdown agrees with the JSON: every row under its own section', () =>
     const section = lines.slice(0, at).reverse().find(l => l.startsWith('## '));
     expect(section, `row ${row.n}`).toBe(row.severity === null ? USER : SECTION[row.severity]);
   }
+});
+
+test('grouped rows preserve each process review and count a mixed group once', () => {
+  const cap = lab('fp', world([...children(4), ...children(2, ['--other'], 300)]));
+  const report = build({
+    loaded: new Map([['fp', cap]]),
+    verdicts: [
+      verdict('fp', '200:1', 'unreviewed', 'Needs review'),
+      verdict('fp', '201:1', 'confirmed', 'Second pass [checked]\n# detail'),
+      verdict('fp', '202:1', 'benign', 'Expected helper'),
+      verdict('fp', '300:1', 'confirmed', 'First run'),
+      verdict('fp', '301:1', 'confirmed', 'Same behavior'),
+    ],
+  }, true);
+  const json: Report = JSON.parse(JSON.stringify(report));
+  const rows = json.captures[0]!.rows!;
+  expect(rows.find(row => row.process?.procId === '200:1')).toMatchObject({
+    repeats: 4,
+    members: [
+      { procId: '200:1', verdict: { status: 'unreviewed', note: 'Needs review', updated: 't' } },
+      { procId: '201:1', verdict: { status: 'confirmed', note: 'Second pass [checked]\n# detail', updated: 't' } },
+      { procId: '202:1', verdict: { status: 'benign', note: 'Expected helper', updated: 't' } },
+      { procId: '203:1', verdict: null },
+    ],
+  });
+  expect(json.summary.rows).toBe(3);
+  expect(json.summary.byVerdict).toEqual({ unreviewed: 1, confirmed: 1, benign: 0, mixed: 1 });
+  expect(json.captures[0]!.userMarked).toEqual([]);
+
+  const md = reportMarkdown(json);
+  expect(md).toContain('1 suspicious, 0 benign, 1 not reviewed, 1 mixed.');
+  expect(md).toContain("- **User's verdicts:** Mixed");
+  expect(md).toContain('Process `200:1`: Not reviewed, note: “Needs review”');
+  expect(md).toContain('Process `201:1`: Suspicious, note: “Second pass \\[checked\\] \\# detail”');
+  expect(md).toContain('Process `202:1`: Benign, note: “Expected helper”');
+  expect(md).toContain('Process `203:1`: Not reviewed\n');
+  expect(md).toContain("- **User's verdicts:** Suspicious");
+  expect(md).toContain('Process `301:1`: Suspicious, note: “Same behavior”');
 });
 
 test('escapes hostile capture text', () => {

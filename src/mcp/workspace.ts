@@ -184,8 +184,8 @@ export class Workspace {
     };
   }
 
-  /** One row in full. `reveal` builds an unredacted report and remembers that this row was shown that way. */
-  async row(name: string, key: string, reveal = false): Promise<ReportRow> {
+  /** The row's evidence and representative process. `reveal` records that the row was shown unredacted. */
+  async row(name: string, key: string, reveal = false): Promise<Omit<ReportRow, 'members'>> {
     const report = await this.report(name, !reveal); // redact unless this is a reveal
     const found = report.captures[0]!.rows?.find(r => r.key === key);
     if (!found) throw new UnknownRow(key);
@@ -194,7 +194,9 @@ export class Workspace {
       if (!list.includes(key)) list.push(key);
       this.reveals.set(name, list);
     }
-    return found;
+    // Review details belong in the exported report. The MCP workspace has no per-process user verdicts.
+    const { members: _members, ...row } = found;
+    return row;
   }
 
   /** Keys of the rows shown unredacted for this capture, in the order they were revealed. */

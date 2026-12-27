@@ -1,7 +1,6 @@
 import type { Severity } from '../rules/rules';
-import type { Status } from '../session/store';
 import { fmtArgs } from '../ui/triage-model';
-import type { ProcRef, Report, ReportCapture, ReportImage, ReportRow, Signature } from './report';
+import { rowVerdictStatus, type ProcRef, type Report, type ReportCapture, type ReportImage, type ReportRow, type ReportVerdictStatus, type Signature } from './report';
 
 /**
  * The report as Markdown, for a person on the security team to read in a ticket or a chat. Everything here comes from
@@ -24,7 +23,7 @@ export function code(s: string): string {
 }
 
 const SEV_WORD: Record<Severity, string> = { high: 'High', med: 'Medium', low: 'Low' };
-const VERDICT_WORD: Record<Status, string> = { unreviewed: 'Not reviewed', confirmed: 'Suspicious', benign: 'Benign' };
+const VERDICT_WORD: Record<ReportVerdictStatus, string> = { unreviewed: 'Not reviewed', confirmed: 'Suspicious', benign: 'Benign', mixed: 'Mixed' };
 const SIG_WORDS: Record<Signature, string> = {
   'apple-platform': 'Apple platform binary', 'team-signed': 'signed by team', 'signed-no-team': 'signed, no team ID',
   adhoc: 'ad-hoc signed', unsigned: 'unsigned', unknown: 'unknown',
@@ -36,6 +35,8 @@ const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n =
 const who = (r: ProcRef): string => (r.pid >= 0 && !r.name.startsWith(`pid ${r.pid}`) ? `${text(r.name)} (pid ${r.pid})` : text(r.name));
 const signature = (i: ReportImage): string =>
   i.signature === 'team-signed' && i.teamId ? `signed by team ${text(i.teamId)}` : SIG_WORDS[i.signature];
+const verdictText = (v: ReportRow['verdict']): string =>
+  `${VERDICT_WORD[v?.status ?? 'unreviewed']}${v?.note ? `, note: “${text(v.note)}”` : ''}`;
 
 /** The latest image whose exec was captured, so it has arguments and a working directory; undefined when none was. */
 function lastExec(images: ReportImage[]): ReportImage | undefined {
@@ -47,8 +48,14 @@ function row(r: ReportRow, fileName: string): string[] {
   const p = r.process;
   const head = [`### ${r.n}. ${text(r.name)}${r.repeats > 1 ? ` ×${r.repeats}` : ''}`, p ? ` (pid ${p.pid})` : '', r.findings[0] ? `: ${text(r.findings[0].title)}` : ''].join('');
   const out = [head, ''];
-  const v = r.verdict;
-  out.push(`- **User's verdict:** ${v ? VERDICT_WORD[v.status] : 'Not reviewed'}${v?.note ? `, note: “${text(v.note)}”` : ''}`);
+  if (r.members) {
+    out.push(`- **User's verdicts:** ${VERDICT_WORD[rowVerdictStatus(r)]}`);
+    for (const member of r.members) {
+      out.push(`  - Process ${code(member.procId)}: ${verdictText(member.verdict)}`);
+    }
+  } else {
+    out.push(`- **User's verdict:** ${verdictText(r.verdict)}`);
+  }
   const marks = [code(fileName)];
   if (r.inFlaggedChain) marks.push('in a flagged chain');
   if (r.reconBurst) marks.push('recon burst');
@@ -117,7 +124,8 @@ export function reportMarkdown(r: Report): string {
   const loaded = r.captures.filter(c => c.loaded);
   const out = [`# Ficus report: ${text(r.session.name)}`, ''];
   out.push(`Generated ${text(r.generated)}. ${plural(s.rows, 'flagged row')} in ${plural(loaded.length, 'loaded capture')}: ${s.bySeverity.high} high, ${s.bySeverity.med} medium, ${s.bySeverity.low} low.`);
-  out.push(`User's verdicts: ${s.byVerdict.confirmed} suspicious, ${s.byVerdict.benign} benign, ${s.byVerdict.unreviewed} not reviewed. (Verdicts were set by the person who ran the capture, not by security staff.)`);
+  const mixed = s.byVerdict.mixed > 0 ? `, ${s.byVerdict.mixed} mixed` : '';
+  out.push(`User's verdicts: ${s.byVerdict.confirmed} suspicious, ${s.byVerdict.benign} benign, ${s.byVerdict.unreviewed} not reviewed${mixed}. (Verdicts were set by the person who ran the capture, not by security staff.)`);
   if (s.hiddenAsRoutine > 0) out.push(`${plural(s.hiddenAsRoutine, 'row')} the user hid as routine ${s.hiddenAsRoutine === 1 ? 'is' : 'are'} included and marked.`);
   if (s.userMarked > 0) out.push(`${plural(s.userMarked, 'process', 'processes')} the user marked without a rule flagging ${s.userMarked === 1 ? 'it is' : 'them are'} listed after the flagged rows.`);
   out.push(r.redacted ? 'Command-line arguments are redacted.' : 'Command lines are complete and may contain secrets.');
