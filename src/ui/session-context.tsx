@@ -14,14 +14,14 @@ import { evictLru, MAX_LOADED_BYTES, touch } from '../session/lru';
 import { applyRoutine, isRiskyRoutine, NO_IDENTITY, programKey, routineImpact, type RoutineResult } from '../session/routine';
 import type { CaptureRec, RoutineRec, Session, Status, Store, Verdict } from '../session/store';
 import { fetchDevFixture } from './dev';
-import { DEFAULT_FILTERS, toggleStatus, type TriageFilters } from './triage-model';
+import { DEFAULT_FILTERS, groupVerdictStatus, toggleStatus, type GroupVerdictStatus, type TriageFilters } from './triage-model';
 
 export type View = 'triage' | 'tree' | 'timeline' | 'confirmed';
 export interface Progress { fileName: string; bytes: number; total: number }
 type CaptureSource = () => Promise<Sourced[]>;
 /** The last verdict pressed (button or key), so it can be taken back: on which capture, from what, to what. */
 export interface LastVerdict {
-  procKey: string; fingerprint: string; from: Status; to: Status; name: string;
+  procKey: string; fingerprint: string; from: GroupVerdictStatus; to: Status; name: string;
   /** Every process the verdict was written to, with the status each had before; more than one for a grouped row. */
   restore: { procKey: string; status: Status }[];
 }
@@ -63,6 +63,10 @@ export interface SessionCtx {
   view: View;
   /** Verdicts of every capture in the session. */
   allVerdicts: Verdict[];
+  /** Binds an export to this visit and reads its snapshot after earlier edits are saved. */
+  prepareExport(sessionId: string): <T>(read: () => Promise<T>) => Promise<T>;
+  /** Registers the open note's flush so exports include text still waiting on the debounce. */
+  registerNoteFlush(flush: () => void): () => void;
   /** procKey → verdict, for the active capture. */
   verdicts: Map<string, Verdict>;
   routine: RoutineRec[];
@@ -111,8 +115,8 @@ export interface SessionCtx {
    * status is read when the call runs (not from what is rendered, which can lag a write that has not finished).
    */
   toggleVerdict(procId: ProcId, pressed: 'confirmed' | 'benign', fingerprint?: string): Promise<void>;
-  /** Saves a note and nothing else: the status is whatever the verdict has when the write runs. */
-  setNote(procId: ProcId, note: string, fingerprint: string): Promise<void>;
+  /** Saves only the note. Resolves true once the note is stored. */
+  setNote(procId: ProcId, note: string, fingerprint: string): Promise<boolean>;
   /** Resolves false when refused (no program identity) or declined at the risky-program prompt. */
   addRoutine(img: Image): Promise<boolean>;
   removeRoutine(key: string): Promise<void>;
@@ -141,18 +145,28 @@ export function useSession(): SessionCtx {
   return c;
 }
 
-/** A verdict write that has not settled by now is given up on, so one stuck write cannot hold every later one. */
-const WRITE_TIMEOUT_MS = 10_000;
-class WriteTimeout extends Error {}
-function settleWithin<T>(p: Promise<T>, ms: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const t = setTimeout(() => { reject(new WriteTimeout('the store is not responding')); }, ms);
-    p.then(v => { clearTimeout(t); resolve(v); }, e => { clearTimeout(t); reject(e as Error); });
+/** One stalled store operation must not hold up later edits. */
+const STORE_TIMEOUT_MS = 10_000;
+class StoreTimeout extends Error {}
+function withStoreDeadline<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      const error = new StoreTimeout('the store is not responding');
+      reject(error);
+      controller.abort(error);
+    }, STORE_TIMEOUT_MS);
+    Promise.resolve().then(() => run(controller.signal)).then(
+      value => { clearTimeout(t); resolve(value); },
+      error => { clearTimeout(t); reject(error); },
+    );
   });
 }
 
 const now = (): string => new Date().toISOString();
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+const storedVerdictKey = (v: Verdict): string => `${v.fingerprint}|${v.procKey}`;
+type VerdictField = 'status' | 'note';
 
 interface SessionVerdicts {
   /** Includes queued changes so a new edit can keep a note that is still being written. */
@@ -200,12 +214,68 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   const queue = useRef<Promise<void>>(Promise.resolve());
   const verdictState = useRef<SessionVerdicts | null>(null);
   /** Queues survive navigation. Keep closed sessions here only while they have writes to finish. */
-  const pendingVerdicts = useRef(new Map<string, SessionVerdicts>());
+  const pendingEdits = useRef(new Map<string, SessionVerdicts>());
+  /** A failed edit keeps exports blocked until a successful edit supersedes it. */
+  const failedEdits = useRef(new Map<string, Map<string, Error>>());
+  const noteFlush = useRef<(() => void) | null>(null);
   const sessionMutations = useRef(new Map<string, Promise<void>>());
   const latest = useRef({ session, capRecs, captures, active, allVerdicts, routine, captureFiles });
   latest.current = { session, capRecs, captures, active, allVerdicts, routine, captureFiles };
 
   const report = useCallback((what: string, e: unknown) => { setStoreError(`${what}: ${message(e)}`); }, []);
+
+  const enqueue = useCallback(<T,>(id: string, state: SessionVerdicts, run: () => Promise<T>): Promise<T> => {
+    const done = (state.tail ?? Promise.resolve()).then(run);
+    const tail = done.then(() => undefined, () => undefined);
+    state.tail = tail;
+    pendingEdits.current.set(id, state);
+    return done.finally(() => {
+      if (state.tail !== tail) return;
+      state.tail = null;
+      pendingEdits.current.delete(id);
+    });
+  }, []);
+
+  const queueEdit = useCallback((
+    id: string, state: SessionVerdicts, fields: string[], write: (signal: AbortSignal) => Promise<void>,
+    settle?: (error: Error | null) => void,
+  ): Promise<Error | null> => enqueue(id, state, async () => {
+    let error: Error | null = null;
+    try { await withStoreDeadline(write); } catch (e) { error = e instanceof Error ? e : new Error(String(e)); }
+    const failures = failedEdits.current.get(id) ?? new Map<string, Error>();
+    for (const key of fields) {
+      if (error) failures.set(key, error);
+      else failures.delete(key);
+    }
+    if (failures.size > 0) failedEdits.current.set(id, failures);
+    else failedEdits.current.delete(id);
+    settle?.(error);
+    return error;
+  }), [enqueue]);
+
+  const registerNoteFlush = useCallback((flush: () => void) => {
+    noteFlush.current = flush;
+    return () => { if (noteFlush.current === flush) noteFlush.current = null; };
+  }, []);
+
+  const prepareExport = useCallback((id: string) => {
+    const generation = gen.current;
+    if (sessionId.current === id) noteFlush.current?.();
+    return async <T,>(read: () => Promise<T>) => {
+      const current = () => sessionId.current === id && gen.current === generation && !sessionMutations.current.has(id);
+      const state = verdictState.current;
+      const canceled = () => new Error('Export canceled because the session changed.');
+      if (!state || !current()) throw canceled();
+      return enqueue(id, state, async () => {
+        if (!current()) throw canceled();
+        const failure = failedEdits.current.get(id)?.values().next().value;
+        if (failure) throw new Error(`Export blocked by unsaved edits. Retry the edit before exporting. ${failure.message}`);
+        const result = await withStoreDeadline(read);
+        if (!current()) throw canceled();
+        return result;
+      });
+    };
+  }, [enqueue]);
 
   const refreshSessions = useCallback(async () => {
     try {
@@ -280,8 +350,11 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   const mutateSession = useCallback(async (id: string, mutate: () => Promise<void>) => {
     if (openRequest.current?.id === id) openRequest.current = null;
     const previous = sessionMutations.current.get(id);
-    const writes = pendingVerdicts.current.get(id)?.tail;
-    const done = Promise.all([previous?.catch(() => { /* reported by its caller */ }), writes]).then(mutate);
+    const writes = pendingEdits.current.get(id)?.tail;
+    const done = Promise.all([previous?.catch(() => { /* reported by its caller */ }), writes]).then(async () => {
+      await mutate();
+      failedEdits.current.delete(id);
+    });
     sessionMutations.current.set(id, done);
     try {
       await done;
@@ -380,7 +453,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     if (sessionMutations.current.has(id)) return;
     const request = { id };
     openRequest.current = request;
-    const saving = pendingVerdicts.current.get(id);
+    const saving = pendingEdits.current.get(id);
     let s: Session | undefined;
     let recs: CaptureRec[]; let vs: Verdict[]; let rs: RoutineRec[];
     try {
@@ -394,8 +467,8 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     queue.current = Promise.resolve();   // …and the new session's loads must not wait for them
     sessionId.current = id;
     // A save could finish while IndexedDB is returning its snapshot. Keep the live verdicts from that queue.
-    const state = pendingVerdicts.current.get(id) ?? saving ?? {
-      latest: vs, stored: new Map(vs.map(v => [`${v.fingerprint}|${v.procKey}`, v])), tail: null,
+    const state = pendingEdits.current.get(id) ?? saving ?? {
+      latest: vs, stored: new Map(vs.map(v => [storedVerdictKey(v), v])), tail: null,
     };
     verdictState.current = state;
     setSession(s); setCapRecs(recs); setAllVerdicts(state.latest); setRoutine(rs); setCaptureFiles(new Map());
@@ -492,117 +565,117 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     () => (capture ? applyRoutine(capture.analysis, capture.model, routineKeys) : null),
     [capture, routineKeys]);
 
-  /**
-   * Every verdict write goes through here. `change` sees the latest queued edit, so two calls in one tick see each other.
-   */
-  const save = useCallback(async (
-    procId: ProcId, fingerprint: string | undefined, change: (prev: Verdict | undefined) => { status: Status; note: string },
-  ): Promise<void> => {
+  /** Derives the whole edit from the latest queued verdicts before writing any of it. */
+  const save = useCallback((
+    procIds: readonly ProcId[], fingerprint: string | undefined, field: VerdictField | 'both',
+    change: (prev: Verdict | undefined, procId: ProcId) => { status: Status; note: string },
+  ): Promise<Error | null> | undefined => {
     const { session: s, active, captures: caps } = latest.current;
     const fp = fingerprint ?? active;
     const state = verdictState.current;
-    if (!s || !fp || !state || sessionId.current !== s.id || sessionMutations.current.has(s.id)) return;
-    const cap = fp ? caps.get(fp) : undefined;
-    const p = cap?.model.processes.get(procId);
-    const queued = cap?.analysis.queue.find(q => q.key === procId);
-    const item = !p && cap ? persistenceItem(cap.model, queued?.persistenceId ?? null) : undefined;
-    const same = (x: Verdict) => x.fingerprint === fp && x.procKey === procId;
-    const prev = state.latest.find(same);
-    let snapshot = prev?.snapshot;   // a capture that is no longer loaded still has the snapshot its verdict was saved with
-    if (cap && (p || item)) {
-      const img = p ? latestImage(p) : undefined;
-      const findings = p ? cap.analysis.findings.get(procId) ?? [] : queued?.findings ?? [];
-      const severity = findings.reduce<Severity | null>(
-        (best, f) => (best === null || SEVERITY_RANK[f.severity] > SEVERITY_RANK[best] ? f.severity : best), null);
-      snapshot = {
-        name: p ? displayName(cap.model, procId) : `persistence: ${basename(item?.plistPath ?? null) || procId}`,
-        path: p ? img?.path ?? null : item?.executablePath ?? null, args: img?.args ?? null,
-        ruleIds: [...new Set(findings.map(f => f.ruleId))], severity, startTime: p ? p.startTime : item?.time ?? null,
-      };
+    if (!s || !fp || !state || sessionId.current !== s.id || sessionMutations.current.has(s.id) || procIds.length === 0) return;
+    const cap = caps.get(fp);
+    const previous = new Map(state.latest.filter(v => v.fingerprint === fp).map(v => [v.procKey, v]));
+    const updated = now();
+    const edits = new Map<string, Verdict>();
+    for (const procId of procIds) {
+      const prev = previous.get(procId);
+      let snapshot = prev?.snapshot;   // a capture that is no longer loaded still has its saved snapshot
+      const p = cap?.model.processes.get(procId);
+      const queued = !p ? cap?.analysis.queue.find(q => q.key === procId) : undefined;
+      const item = cap && queued ? persistenceItem(cap.model, queued.persistenceId) : undefined;
+      if (cap && (p || item)) {
+        const img = p ? latestImage(p) : undefined;
+        const findings = p ? cap.analysis.findings.get(procId) ?? [] : queued?.findings ?? [];
+        const severity = findings.reduce<Severity | null>(
+          (best, f) => (best === null || SEVERITY_RANK[f.severity] > SEVERITY_RANK[best] ? f.severity : best), null);
+        snapshot = {
+          name: p ? displayName(cap.model, procId) : `persistence: ${basename(item?.plistPath ?? null) || procId}`,
+          path: p ? img?.path ?? null : item?.executablePath ?? null, args: img?.args ?? null,
+          ruleIds: [...new Set(findings.map(f => f.ruleId))], severity, startTime: p ? p.startTime : item?.time ?? null,
+        };
+      }
+      if (!snapshot) return;
+      const verdict = { sessionId: s.id, fingerprint: fp, procKey: procId, ...change(prev, procId), updated, snapshot };
+      edits.set(storedVerdictKey(verdict), verdict);
     }
-    if (!snapshot) return;
-    const v: Verdict = { sessionId: s.id, fingerprint: fp, procKey: procId, ...change(prev), updated: now(), snapshot };
-    // Synchronous, so a second call in the same tick sees this verdict (and its note); undone if the write fails.
-    state.latest = [...state.latest.filter(x => !same(x)), v];
-    const open = () => verdictState.current === state;
-    const key = `${fp}|${procId}`;
-    const done = (state.tail ?? Promise.resolve()).then(() => settleWithin(store.setVerdict(v), WRITE_TIMEOUT_MS));
-    const tail = done.catch(() => { /* reported below, by the call that made it */ });
-    state.tail = tail;
-    pendingVerdicts.current.set(s.id, state);
-    try {
-      await done;
-      state.stored.set(key, v);
-    } catch (e) {
-      // Back to what the store holds. A newer queued edit is responsible for its own result.
-      if (state.latest.includes(v)) {
-        const last = state.stored.get(key);
-        state.latest = [...state.latest.filter(x => x !== v), ...(last ? [last] : [])];
-        if (open()) setAllVerdicts(state.latest);
-      }
-      if (open()) {
-        if (e instanceof WriteTimeout) setStoreError('Could not confirm the verdict was saved (the store is not responding); it may still be saved.');
-        else report('Could not save the verdict', e);
-      }
-      return;
-    } finally {
-      if (state.tail === tail) {
-        state.tail = null;
-        pendingVerdicts.current.delete(s.id);
-      }
-    }
-    if (open()) {
+    const batch = [...edits.values()];
+    state.latest = [...state.latest.filter(v => !edits.has(storedVerdictKey(v))), ...batch];
+    const changed = field === 'both' ? ['status', 'note'] : [field];
+    const fields = [...edits.keys()].flatMap(key => changed.map(name => `verdict:${key}:${name}`));
+    let written: Verdict[] = [];
+    return queueEdit(s.id, state, fields, signal => {
+      // An unchanged field comes from the committed row. A failed status edit must not ride along with a later note.
+      written = batch.map(v => {
+        const saved = state.stored.get(storedVerdictKey(v));
+        return {
+          ...v,
+          status: field === 'note' ? saved?.status ?? 'unreviewed' : v.status,
+          note: field === 'status' ? saved?.note ?? '' : v.note,
+        };
+      });
+      return written.length === 1 ? store.setVerdict(written[0]!, signal) : store.setVerdicts(written, signal);
+    }, error => {
+      if (!error) for (const v of written) state.stored.set(storedVerdictKey(v), v);
+      state.latest = state.latest.flatMap(v => {
+        const key = storedVerdictKey(v);
+        if (edits.get(key) !== v) return [v];   // a newer queued edit answers for its own result
+        const saved = state.stored.get(key);
+        return saved ? [saved] : [];
+      });
+      if (verdictState.current !== state) return;
       setAllVerdicts(state.latest);
-      setSession(cur => (cur && cur.updated < v.updated ? { ...cur, updated: v.updated } : cur));
-    }
-    store.touchSession(s.id).catch(() => { /* best-effort: only the "updated" time is lost */ });
-  }, [store, report]);
+      if (error instanceof StoreTimeout) setStoreError('Could not confirm the verdict was saved (the store is not responding); it may still be saved.');
+      else if (error) report('Could not save the verdict', error);
+      else setSession(cur => (cur && cur.updated < updated ? { ...cur, updated } : cur));
+    });
+  }, [store, queueEdit, report]);
 
-  const setVerdict = useCallback(
-    (procId: ProcId, status: Status, note?: string, fingerprint?: string) =>
-      save(procId, fingerprint, prev => ({ status, note: note ?? prev?.note ?? '' })),
-    [save]);
+  const setVerdict = useCallback(async (procId: ProcId, status: Status, note?: string, fingerprint?: string) => {
+    await save([procId], fingerprint, note === undefined ? 'status' : 'both', prev => ({ status, note: note ?? prev?.note ?? '' }));
+  }, [save]);
   const toggleVerdict = useCallback((procId: ProcId, pressed: 'confirmed' | 'benign', fingerprint?: string) => {
     const fp = fingerprint ?? latest.current.active;
-    // A grouped row stands for several identical processes: the verdict goes to all of them, and the row's own status
-    // (the one toggled) is its first member's. A process that is not in a group covers just itself.
+    // A grouped verdict applies to every member, clearing only when they all already have it.
     const cap = fp ? latest.current.captures.get(fp) : undefined;
     const row = cap ? queueItemFor(cap.analysis, procId) : undefined;
     const covered = row && row.members.length > 1 ? row.members : [procId];
-    const statusOf = (id: ProcId): Status => verdictState.current?.latest.find(x => x.fingerprint === fp && x.procKey === id)?.status ?? 'unreviewed';
-    const restore = covered.map(id => ({ procKey: id, status: statusOf(id) }));
-    const from = statusOf(covered[0]!);
+    const statuses = new Map(verdictState.current?.latest.filter(v => v.fingerprint === fp).map(v => [v.procKey, v.status]));
+    const restore = covered.map(id => ({ procKey: id, status: statuses.get(id) ?? 'unreviewed' as const }));
+    const from = groupVerdictStatus(restore, member => member.status);
     const to = toggleStatus(from, pressed);
-    // save() runs this synchronously, before its first await, and only when it goes on to write: that is when the press counts.
-    let wrote = false;
-    const done = Promise.all(covered.map(id => save(id, fingerprint, prev => {
-      wrote = true;
-      return { status: to, note: prev?.note ?? '' };
-    }))).then(() => undefined);
-    if (wrote && fp !== null) {
+    const done = save(covered, fp ?? undefined, 'status', prev => ({ status: to, note: prev?.note ?? '' }));
+    if (done && fp !== null) {
       const name = verdictState.current?.latest.find(x => x.fingerprint === fp && x.procKey === covered[0])?.snapshot.name ?? covered[0]!;
-      setLastVerdict({ procKey: covered[0]!, fingerprint: fp, from, to, name, restore });
+      const entry = { procKey: covered[0]!, fingerprint: fp, from, to, name, restore };
+      setLastVerdict(entry);
+      return done.then(error => {
+        if (error) setLastVerdict(current => current === entry ? null : current);
+      });
     }
-    return done;
+    return Promise.resolve();
   }, [save]);
   const lastVerdictRef = useRef(lastVerdict);
   lastVerdictRef.current = lastVerdict;
   const undoLastVerdict = useCallback(async () => {
     const lv = lastVerdictRef.current;
     if (!lv) return;
+    const generation = gen.current;
     setLastVerdict(null);
     if (lv.fingerprint === latest.current.active) selectKey(lv.procKey);
-    await Promise.all(lv.restore.map(r => save(r.procKey, lv.fingerprint, prev => ({ status: r.status, note: prev?.note ?? '' }))));
+    const statuses = new Map(lv.restore.map(r => [r.procKey, r.status]));
+    const error = await save([...statuses.keys()], lv.fingerprint, 'status', (prev, id) => ({ status: statuses.get(id)!, note: prev?.note ?? '' }));
+    if (error && gen.current === generation) setLastVerdict(current => current ?? lv);
   }, [save, selectKey]);
-  const setNote = useCallback(
-    (procId: ProcId, note: string, fingerprint: string) =>
-      save(procId, fingerprint, prev => ({ status: prev?.status ?? 'unreviewed', note })),
-    [save]);
+  const setNote = useCallback(async (procId: ProcId, note: string, fingerprint: string) => {
+    return (await save([procId], fingerprint, 'note', prev => ({ status: prev?.status ?? 'unreviewed', note }))) === null;
+  }, [save]);
 
   const addRoutine = useCallback(async (img: Image): Promise<boolean> => {
     const sid = sessionId.current;
     const key = programKey(img);
-    if (!sid || key === NO_IDENTITY) return false;
+    const state = verdictState.current;
+    if (!sid || !state || sessionMutations.current.has(sid) || key === NO_IDENTITY) return false;
     const name = basename(img.path) || img.signingId || key;
     // One prompt for both reasons to stop: an attacker-favoured program, and high or persistence rows that stay visible.
     let kept = 0;
@@ -616,24 +689,27 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     }
     if (warn.length > 0 && !window.confirm(`${warn.join(' ')} Mark it anyway?`)) return false;
     const rec: RoutineRec = { sessionId: sid, programKey: key, label: name, added: now() };
-    try { await store.addRoutine(rec); } catch (e) { report('Could not save the routine mark', e); return false; }
+    const error = await queueEdit(sid, state, [`routine:${key}`], signal => store.addRoutine(rec, signal));
+    if (error) { report('Could not save the routine mark', error); return false; }
     if (sessionId.current === sid) setRoutine(list => [...list.filter(r => r.programKey !== key), rec]);
     return true;
-  }, [store, report]);
+  }, [store, queueEdit, report]);
 
   const removeRoutine = useCallback(async (key: string) => {
     const sid = sessionId.current;
-    if (!sid) return;
-    try { await store.removeRoutine(sid, key); } catch (e) { report('Could not remove the routine mark', e); return; }
+    const state = verdictState.current;
+    if (!sid || !state || sessionMutations.current.has(sid)) return;
+    const error = await queueEdit(sid, state, [`routine:${key}`], signal => store.removeRoutine(sid, key, signal));
+    if (error) { report('Could not remove the routine mark', error); return; }
     if (sessionId.current === sid) setRoutine(list => list.filter(r => r.programKey !== key));
-  }, [store, report]);
+  }, [store, queueEdit, report]);
 
   const dismissStoreError = useCallback(() => { setStoreError(null); }, []);
 
   const value: SessionCtx = {
     store, sessions, sessionsLoaded, captureCounts, persisted, storeError, dismissStoreError, createSession, renameSession, deleteSession, importSessionFile,
     reimportSession: reimport, saveFolder, chooseSaveFolder,
-    session, capRecs, captures, active, capture, view, allVerdicts, verdicts, routine, routineKeys, triage,
+    session, capRecs, captures, active, capture, view, allVerdicts, prepareExport, registerNoteFlush, verdicts, routine, routineKeys, triage,
     triageOrigin, returnToTriage, lastVerdict, undoLastVerdict,
     selected, selectedItem, focusId: focus?.id ?? null, focusNonce: focus?.n ?? 0, triageFilters, updateTriageFilters, progress, loadError, exportOpts, setExportOpts, openSession, closeSession, loadFiles, loadFilesFrom, captureFiles, reloadCaptures, setActive, setView: changeView,
     setVerdict, toggleVerdict, setNote, addRoutine, removeRoutine, selectProc, selectItem, showInTree,

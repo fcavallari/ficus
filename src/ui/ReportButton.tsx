@@ -5,7 +5,7 @@ import { downloadText } from './download';
 import { useSession } from './session-context';
 
 export interface ReportExport {
-  write(): void;
+  write(): Promise<void>;
   disabled: boolean;
   /** What the last click downloaded, for a status line. */
   done: string | null;
@@ -20,13 +20,15 @@ export function useReportExport(): ReportExport {
   const c = useSession();
   const [done, setDone] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const write = () => {
+  const write = async () => {
     setDone(null); setError(null);
     const session = c.session!;
     const missing = c.capRecs.filter(r => !c.captures.has(r.fingerprint));
     try {
+      const [verdicts, routine] = await c.prepareExport(session.id)(() =>
+        Promise.all([c.store.listVerdicts(session.id), c.store.listRoutine(session.id)]));
       const report = buildReport(
-        { session, capRecs: c.capRecs, loaded: c.captures, verdicts: c.allVerdicts, routineKeys: c.routineKeys },
+        { session, capRecs: c.capRecs, loaded: c.captures, verdicts, routineKeys: new Set(routine.map(r => r.programKey)) },
         { redactArgs: c.exportOpts.redactArgs, generated: new Date().toISOString() },
       );
       const md = reportFileName(session, 'md');

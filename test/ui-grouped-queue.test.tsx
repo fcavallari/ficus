@@ -70,6 +70,32 @@ test('selecting any member selects the group row, and the detail pane lists the 
   expect(row).toHaveAttribute('aria-selected', 'true');
 });
 
+test('marking an unreviewed member suspicious applies to the whole group after a capture grows', async () => {
+  await open(world(children(1)));
+  act(() => { ctx.selectProc('200:1'); });
+  const pane = () => within(screen.getByRole('region', { name: 'Selected process' }));
+  const suspicious = () => pane().getByRole('button', { name: /Mark suspicious/ });
+  await act(async () => { fireEvent.click(suspicious()); });
+  await waitFor(() => { expect(ctx.verdicts.get('200:1')?.status).toBe('confirmed'); });
+
+  runLoadMock.mockResolvedValueOnce({ ...make(world(children(3))), size: 2 });
+  await act(async () => { await ctx.loadFiles([new File(['xx'], 'loop.jsonl')]); });
+  act(() => { ctx.selectProc('201:1'); });
+  expect(ctx.verdicts.get('201:1')).toBeUndefined();
+  expect(pane().getByText('Group verdict:', { exact: true }).parentElement).toHaveTextContent('Mixed');
+  expect(suspicious()).toHaveAttribute('aria-pressed', 'false');
+  expect(pane().getByRole('button', { name: /Mark benign/ })).toHaveAttribute('aria-pressed', 'false');
+  expect(options().find(o => o.textContent?.includes('×3'))).toHaveTextContent('Mixed');
+
+  await act(async () => { fireEvent.click(suspicious()); });
+  const statuses = () => ['200:1', '201:1', '202:1'].map(id => ctx.verdicts.get(id)?.status);
+  await waitFor(() => { expect(statuses()).toEqual(['confirmed', 'confirmed', 'confirmed']); });
+  expect(suspicious()).toHaveAttribute('aria-pressed', 'true');
+
+  await act(async () => { fireEvent.click(suspicious()); });
+  await waitFor(() => { expect(statuses()).toEqual(['unreviewed', 'unreviewed', 'unreviewed']); });
+});
+
 test('j and k move on from a member of a group', async () => {
   await open();
   act(() => { ctx.selectProc('201:1'); });
@@ -93,4 +119,21 @@ test('the Suspicious tab lists a confirmed group once, with its count', async ()
   expect(items).toHaveLength(1);
   expect(items[0]).toHaveTextContent('×3');
   expect(screen.getByRole('heading', { name: /Marked suspicious in this session/ })).toHaveTextContent('1');
+});
+
+test('the Suspicious tab shows each suspicious group member’s note with its PID', async () => {
+  await open(m, <ConfirmedTab />);
+  await act(async () => {
+    await ctx.setVerdict('200:1', 'confirmed', 'Wrote a launch item');
+    await ctx.setVerdict('201:1', 'confirmed', 'Started a helper');
+    await ctx.setVerdict('202:1', 'benign', 'Expected activity');
+  });
+
+  const list = screen.getByRole('list', { name: 'Suspicious processes' });
+  const items = within(list).getAllByRole('listitem');
+  expect(items).toHaveLength(1);
+  expect(items[0]).toHaveTextContent('×2');
+  expect(items[0]).toHaveTextContent(/PID 200\s+Wrote a launch item/);
+  expect(items[0]).toHaveTextContent(/PID 201\s+Started a helper/);
+  expect(items[0]).not.toHaveTextContent('Expected activity');
 });

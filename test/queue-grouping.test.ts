@@ -109,7 +109,7 @@ test('foldByRow folds the verdicts of one group, and leaves the rest alone', () 
   const cap = { fingerprint: 'fp', fileName: 'x.jsonl', size: 1, model: m, analysis: analyze(m) };
   const vs = ['200:1', '201:1', '202:1', '300:1', '999:1'].map(id => verdict('fp', id, 'confirmed'));
   const folded = foldByRow(vs, new Map([['fp', cap]]));
-  expect(folded.map(f => [f.verdict.procKey, f.repeats])).toEqual([['200:1', 3], ['300:1', 1], ['999:1', 1]]);
+  expect(folded.map(group => group.map(v => v.procKey))).toEqual([['200:1', '201:1', '202:1'], ['300:1'], ['999:1']]);
   // A capture that is not loaded cannot be grouped: every verdict stands alone.
-  expect(foldByRow(vs, new Map()).map(f => f.repeats)).toEqual([1, 1, 1, 1, 1]);
+  expect(foldByRow(vs, new Map())).toEqual(vs.map(v => [v]));
 });

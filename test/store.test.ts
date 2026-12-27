@@ -38,6 +38,36 @@ test('verdicts scoped to session and fingerprint', async () => {
   await store.setVerdict(verdict(a.id, 'fp', 'p1', 'benign'));   // same key replaces
   expect(await store.listVerdicts(a.id, 'fp')).toHaveLength(1);
 });
+
+test('a failed verdict batch rolls back earlier members and the session timestamp', async () => {
+  const s = await store.createSession('batch');
+  const first = verdict(s.id, 'fp', 'p1', 'benign');
+  await store.setVerdict(first);
+  const before = await store.listSessions();
+  const invalid = { ...verdict(s.id, 'fp', 'p2', 'confirmed'), procKey: {} as never };
+  await expect(store.setVerdicts([{ ...first, status: 'confirmed' }, invalid])).rejects.toThrow();
+  expect(await store.listVerdicts(s.id)).toEqual([first]);
+  expect(await store.listSessions()).toEqual(before);
+});
+
+test('aborting a verdict batch rolls back requests already submitted to IndexedDB', async () => {
+  const s = await store.createSession('batch');
+  const controller = new AbortController();
+  const put = IDBObjectStore.prototype.put;
+  const spy = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+    const request = put.call(this, value, key);
+    if (this.name === 'verdicts') controller.abort();
+    return request;
+  });
+  try {
+    await expect(store.setVerdicts([
+      verdict(s.id, 'fp', 'p1', 'confirmed'), verdict(s.id, 'fp', 'p2', 'confirmed'),
+    ], controller.signal)).rejects.toThrow();
+  } finally { spy.mockRestore(); }
+  expect(await store.listVerdicts(s.id)).toEqual([]);
+  expect(await store.listSessions()).toEqual([s]);
+});
+
 test('rename and delete cascade', async () => {
   const a = await store.createSession('a'); const b = await store.createSession('b');
   await store.renameSession(a.id, 'renamed');
