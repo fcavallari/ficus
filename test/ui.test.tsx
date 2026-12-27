@@ -508,11 +508,11 @@ test('persist() is requested once, when the first session is created', async () 
   render(<App />);
   expect(await screen.findByText(/Storage: persistent/)).toBeInTheDocument();
   await newSession('first');
-  await screen.findByText(CMD);
+  await screen.findByRole('heading', { level: 1, name: 'first' });
   expect(persist).toHaveBeenCalledTimes(1);
   await user.click(screen.getByRole('button', { name: /sessions/i }));
   await newSession('second');
-  await screen.findByText(CMD);
+  await screen.findByRole('heading', { level: 1, name: 'second' });
   expect(persist).toHaveBeenCalledTimes(1);
 });
 

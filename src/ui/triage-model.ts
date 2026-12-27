@@ -195,32 +195,33 @@ export function overview(cap: LoadedCapture, queue: QueueItem[], verdicts: Map<s
  */
 export interface CoverageNote { id: string; level: 'warn' | 'info'; title: string; detail: string; checks: string[] }
 
-/**
- * The event types the capture command subscribes to, what only that type gives the viewer, and the checks that cannot
- * fire without it. Programs and signatures are not on the list: every event carries its process's executable and
- * signature, so they are known without exec events; command lines, working directories and script paths are not.
- */
 const ARG_CHECKS = ['fake-prompt', 'osascript-script', 'keychain-access', 'security-setting-change', 'dscl-authonly', 'launchctl-load',
   'quarantine-strip', 'payload-decode', 'shell-from-pipe', 'reverse-shell', 'timestomp', 'download', 'file-upload', 'archive-staging', 'recon', 'known-indicator'];
-const EXPECTED: { type: string; gives: string; checks: string[]; level?: 'warn' | 'info' }[] = [
-  { type: 'exec', gives: 'command lines, working directories or script paths (programs and signatures still come from every event\'s process, so the location and signature checks can fire)',
-    checks: [...ARG_CHECKS, 'odd-location-exec'] },
-  { type: 'fork', gives: 'which process instance forked each child, or when. Each process is still tied to its parent through its own parent pid and token, which can point at the wrong process when a pid was reused, and a child that ran nothing of its own may be missing',
+/** The command subscribes to every type here. Types in one entry supply the same kind of evidence. */
+const RECOMMENDED_EVENTS: { types: readonly [string, ...string[]]; gives: string; checks: string[]; level?: 'warn' | 'info' }[] = [
+  { types: ['fork'], gives: 'which process instance forked each child, or when. Each process is still tied to its parent through its own parent pid and token, which can point at the wrong process when a pid was reused, and a child that ran nothing of its own may be missing',
     checks: [], level: 'warn' },
-  { type: 'exit', gives: 'when processes ended', checks: [] },
-  { type: 'create', gives: 'files written', checks: ['persistence-plist', 'download', 'known-indicator', 'mass-rename'] },
-  { type: 'rename', gives: 'files moved into place', checks: ['persistence-plist', 'known-indicator', 'mass-rename'] },
-  { type: 'unlink', gives: 'files deleted', checks: [] },
-  { type: 'setextattr', gives: 'extended attributes set on files', checks: [] },
-  { type: 'btm_launch_item_add', gives: 'launch items, login items, agents and daemons registered', checks: ['persistence-item', 'persistence-plist'] },
-  { type: 'btm_launch_item_remove', gives: 'launch items removed', checks: [] },
+  { types: ['exec'], gives: 'command lines, working directories or script paths (programs and signatures still come from every event\'s process, so the location and signature checks can fire)',
+    checks: [...ARG_CHECKS, 'odd-location-exec'] },
+  { types: ['exit'], gives: 'when processes ended', checks: [] },
+  { types: ['create'], gives: 'files written', checks: ['persistence-plist', 'download', 'known-indicator', 'mass-rename'] },
+  { types: ['rename'], gives: 'files moved into place', checks: ['persistence-plist', 'known-indicator', 'mass-rename'] },
+  { types: ['unlink'], gives: 'files deleted', checks: [] },
+  { types: ['setextattr'], gives: 'extended attributes set on files', checks: [] },
+  { types: ['clone', 'copyfile'], gives: 'file copies made through APFS cloning or the copyfile call',
+    checks: ['credential-store-copy', 'persistence-plist', 'dropped-then-executed', 'apple-masquerade', 'known-indicator'] },
+  { types: ['btm_launch_item_add'], gives: 'launch items, login items, agents and daemons registered', checks: ['persistence-item', 'persistence-plist'] },
+  { types: ['btm_launch_item_remove'], gives: 'launch items removed', checks: [] },
 ];
+
+export const CAPTURE_COMMAND = `sudo eslogger ${RECOMMENDED_EVENTS.flatMap(e => e.types).join(' ')} > capture.jsonl`;
 
 const ruleTitle = (id: string): string => RULES.find(r => r.id === id)?.title ?? id;
 const n = (x: number): string => x.toLocaleString('en-US');
 
 export function coverage(m: CaptureModel): { versions: number[]; notes: CoverageNote[] } {
   const stats = m.stats;
+  const kinds = stats.kinds;
   const notes: CoverageNote[] = [];
   const versions = stats.versions.filter(v => v > 0);
 
@@ -255,20 +256,21 @@ export function coverage(m: CaptureModel): { versions: number[]; notes: Coverage
       checks: [],
     });
   }
-  if (stats.kinds) {
-    for (const e of EXPECTED) {
-      if ((stats.kinds[e.type] ?? 0) > 0) continue;
+  if (kinds) {
+    for (const e of RECOMMENDED_EVENTS) {
+      if (e.types.some(type => (kinds[type] ?? 0) > 0)) continue;
+      const types = e.types.join(' or ');
       notes.push({
-        id: `none-${e.type}`, level: e.level ?? (e.checks.length > 0 ? 'warn' : 'info'),
-        title: `No ${e.type} events`,
-        detail: `This capture has none, so it cannot show ${e.gives}. Either none happened while it ran, or eslogger was not subscribed to ${e.type}; the file cannot say which.`,
+        id: `none-${e.types.join('-')}`, level: e.level ?? (e.checks.length > 0 ? 'warn' : 'info'),
+        title: `No ${types} events`,
+        detail: `This capture has none, so it cannot show ${e.gives}. Either none happened while it ran, or eslogger was not subscribed to ${types}; the file cannot say which.`,
         checks: e.checks,
       });
     }
   }
   // write and close are left out of the recommended capture (both are noisy); without either, a plist that already
   // existed and was overwritten in place leaves no trace.
-  if (stats.kinds && !(stats.kinds.write ?? 0) && !(stats.kinds.close ?? 0) && !(stats.otherEvents.close ?? 0)) {
+  if (kinds && !(kinds.write ?? 0) && !(kinds.close ?? 0) && !(stats.otherEvents.close ?? 0)) {
     notes.push({
       id: 'none-write-close', level: 'info', title: 'No write or close events',
       detail: 'A launch agent or daemon plist that already existed and was overwritten in place shows only as a write, or a close marked modified. This capture has neither, so such an overwrite cannot be seen; a plist created or renamed into place still is. Both event types are optional and noisy, so the recommended capture leaves them out.',
