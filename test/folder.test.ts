@@ -47,16 +47,30 @@ test('a file of this very session wins over a newer one from another session wit
   expect(await findSavedCopy(onlyTwin, s)).toMatchObject({ fileName: saveFileName(twin), byId: false });
 });
 
-test('the newest of several copies wins; unrelated, broken and other sessions’ files are skipped', async () => {
+test('the latest embedded revision wins even if an older copy has a newer file timestamp', async () => {
   const other = await store.createSession('other');
+  const old = await saved(s, 5);
+  await store.removeRoutine(s.id, 'k');
   const dir = fakeFolder('cases', {
-    'lab.old.ficus-session.json': await saved(s, 1),
+    'lab.old.ficus-session.json': old,
     'lab.new.ficus-session.json': await saved(s, 3),
     'lab.broken.ficus-session.json': { text: '{', lastModified: 9 },
     [saveFileName(other)]: await saved(other, 9),
   });
   expect((await findSavedCopy(dir, s))?.fileName).toBe('lab.new.ficus-session.json');
   expect(await findSavedCopy(fakeFolder('empty'), s)).toBeNull();
+});
+
+test('copies without embedded revisions are ordered by file timestamp', async () => {
+  const copy = await saved(s, 1);
+  const data = JSON.parse(copy.text);
+  delete data.session.updated;
+  const text = JSON.stringify(data);
+  const dir = fakeFolder('cases', {
+    'lab.old.ficus-session.json': { text, lastModified: 1 },
+    'lab.new.ficus-session.json': { text, lastModified: 3 },
+  });
+  expect((await findSavedCopy(dir, s))?.fileName).toBe('lab.new.ficus-session.json');
 });
 
 test('writeFile creates or replaces the file; permitted asks only when allowed to', async () => {

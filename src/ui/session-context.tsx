@@ -19,6 +19,7 @@ import { DEFAULT_FILTERS, groupVerdictStatus, toggleStatus, type GroupVerdictSta
 export type View = 'triage' | 'tree' | 'timeline' | 'confirmed';
 export interface Progress { fileName: string; bytes: number; total: number }
 type CaptureSource = () => Promise<Sourced[]>;
+type CaptureLoad = Sourced & { reloadFingerprint?: string };
 /** The last verdict pressed (button or key), so it can be taken back: on which capture, from what, to what. */
 export interface LastVerdict {
   procKey: string; fingerprint: string; from: GroupVerdictStatus; to: Status; name: string;
@@ -45,7 +46,7 @@ export interface SessionCtx {
   /** Null when the file marks a risky program routine and the person declined. */
   importSessionFile(file: File): Promise<Session | null>;
   /** Swaps session `id`'s captures, verdicts, notes and routine marks for the file's; it keeps its name. Rejects with a readable message. */
-  reimportSession(id: string, data: SessionExport): Promise<void>;
+  reimportSession(id: string, data: SessionExport, expectedUpdated: string): Promise<void>;
   /** The folder Save session writes into and opening a session looks in. Null until one is chosen, and where the browser cannot. */
   saveFolder: DirHandle | null;
   /** Asks for a folder and remembers it. Resolves null when the picker was closed. */
@@ -117,6 +118,8 @@ export interface SessionCtx {
   toggleVerdict(procId: ProcId, pressed: 'confirmed' | 'benign', fingerprint?: string): Promise<void>;
   /** Saves only the note. Resolves true once the note is stored. */
   setNote(procId: ProcId, note: string, fingerprint: string): Promise<boolean>;
+  /** The last saved text for a note with a failed edit. */
+  savedNoteAfterFailure(procId: ProcId, fingerprint: string): string | undefined;
   /** Resolves false when refused (no program identity) or declined at the risky-program prompt. */
   addRoutine(img: Image): Promise<boolean>;
   removeRoutine(key: string): Promise<void>;
@@ -165,8 +168,9 @@ function withStoreDeadline<T>(run: (signal: AbortSignal) => Promise<T>): Promise
 
 const now = (): string => new Date().toISOString();
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
-const storedVerdictKey = (v: Verdict): string => `${v.fingerprint}|${v.procKey}`;
+const storedVerdictKey = (v: Pick<Verdict, 'fingerprint' | 'procKey'>): string => `${v.fingerprint}|${v.procKey}`;
 type VerdictField = 'status' | 'note';
+const verdictEditKey = (key: string, field: VerdictField): string => `verdict:${key}:${field}`;
 
 interface SessionVerdicts {
   /** Includes queued changes so a new edit can keep a note that is still being written. */
@@ -215,7 +219,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   const verdictState = useRef<SessionVerdicts | null>(null);
   /** Queues survive navigation. Keep closed sessions here only while they have writes to finish. */
   const pendingEdits = useRef(new Map<string, SessionVerdicts>());
-  /** A failed edit keeps exports blocked until a successful edit supersedes it. */
+  /** A failed edit keeps exports blocked until it is saved or discarded. */
   const failedEdits = useRef(new Map<string, Map<string, Error>>());
   const noteFlush = useRef<(() => void) | null>(null);
   const sessionMutations = useRef(new Map<string, Promise<void>>());
@@ -269,7 +273,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       return enqueue(id, state, async () => {
         if (!current()) throw canceled();
         const failure = failedEdits.current.get(id)?.values().next().value;
-        if (failure) throw new Error(`Export blocked by unsaved edits. Retry the edit before exporting. ${failure.message}`);
+        if (failure) throw new Error(`Export blocked by unsaved edits. Retry the edit or discard a failed note before exporting. ${failure.message}`);
         const result = await withStoreDeadline(read);
         if (!current()) throw canceled();
         return result;
@@ -380,24 +384,37 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     return s;
   }, [store, refreshSessions]);
 
-  const reimport = useCallback(async (id: string, data: SessionExport) => {
-    await mutateSession(id, () => reimportSession(store, id, data));
+  const reimport = useCallback(async (id: string, data: SessionExport, expectedUpdated: string) => {
+    await mutateSession(id, () => reimportSession(store, id, data, expectedUpdated));
     await refreshSessions();
   }, [store, mutateSession, refreshSessions]);
 
   /** `g` is the session generation the load started under; every state or store write re-checks it. */
-  const loadOne = useCallback(async (sid: string, g: number, signal: AbortSignal, file: File, handle: CaptureFileHandle | null): Promise<void> => {
+  const loadOne = useCallback(async (sid: string, g: number, signal: AbortSignal, source: CaptureLoad): Promise<void> => {
+    const { file, handle, reloadFingerprint } = source;
     const live = () => gen.current === g;
     setProgress({ fileName: file.name, bytes: 0, total: file.size });
-    const cap = await runLoad(file, (bytes, total) => { if (live()) setProgress({ fileName: file.name, bytes, total }); }, signal);
+    const previous = reloadFingerprint === undefined ? undefined
+      : (await store.listCaptures(sid)).find(rec => rec.fingerprint === reloadFingerprint);
+    if (!live()) return;
+    let cap = await runLoad(file, (bytes, total) => { if (live()) setProgress({ fileName: file.name, bytes, total }); }, signal, previous);
     if (!live()) return;   // the user left the session while it was loading: drop the result
+    if (reloadFingerprint === undefined && cap.contentHash !== undefined) {
+      // A file already extended by Reload may have a saved key different from its ordinary fingerprint.
+      const captures = await store.listCaptures(sid);
+      if (!live()) return;
+      const matches = captures.filter(rec => rec.size === cap.size && rec.contentHash === cap.contentHash);
+      if (matches.length === 1 && matches[0]!.fingerprint !== cap.fingerprint) {
+        cap = { ...cap, fingerprint: matches[0]!.fingerprint };
+      }
+    }
     const rec: CaptureRec = {
       sessionId: sid, fingerprint: cap.fingerprint, fileName: cap.fileName || file.name, size: cap.size,
       events: cap.model.stats.events, processes: cap.model.processes.size, flagged: cap.analysis.queue.length, added: now(),
+      ...(cap.contentHash === undefined ? {} : { contentHash: cap.contentHash }),
     };
     // Same fingerprint as a stored capture: the store updates size and counts and keeps the verdicts' key.
     await store.upsertCapture(rec);
-    store.touchSession(sid).catch(() => { /* best-effort: only the "updated" time is lost */ });
     if (handle) {
       rememberCaptureFile(sid, cap.fingerprint, handle).catch(() => { /* it can still be reloaded until the tab closes */ });
       if (live()) setCaptureFiles(m => new Map(m).set(cap.fingerprint, handle));
@@ -414,9 +431,9 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     setTriageOrigin(null);
   }, [store]);
 
-  const loadFiles = useCallback((files: File[], handles?: (CaptureFileHandle | null)[]): Promise<void> => {
+  const loadSources = useCallback((sources: CaptureLoad[]): Promise<void> => {
     const sid = sessionId.current;
-    if (!sid || files.length === 0) return Promise.resolve();
+    if (!sid || sources.length === 0) return Promise.resolve();
     const g = gen.current;
     const signal = loadAbort.current.signal;   // replaced whenever the generation moves on
     // Serialised: a drop while another file is still parsing waits its turn. A run queued under an older
@@ -425,16 +442,19 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       if (gen.current !== g) return;
       const errors: string[] = [];
       setLoadError(null);
-      for (const [i, file] of files.entries()) {
+      for (const source of sources) {
         if (gen.current !== g) return;
-        try { await loadOne(sid, g, signal, file, handles?.[i] ?? null); }
-        catch (e) { errors.push(files.length > 1 ? `${file.name}: ${message(e)}` : message(e)); }
+        try { await loadOne(sid, g, signal, source); }
+        catch (e) { errors.push(sources.length > 1 ? `${source.file.name}: ${message(e)}` : message(e)); }
       }
       if (gen.current === g) { setProgress(null); setLoadError(errors.length ? errors.join('\n') : null); }
     };
     queue.current = queue.current.then(run);
     return queue.current;
   }, [loadOne]);
+
+  const loadFiles = useCallback((files: File[], handles?: (CaptureFileHandle | null)[]) =>
+    loadSources(files.map((file, i) => ({ file, handle: handles?.[i] ?? null }))), [loadSources]);
 
   const loadFilesFrom = useCallback(async (acquire: CaptureSource): Promise<void> => {
     if (sessionId.current === null) return;
@@ -443,11 +463,11 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       // Start in the original event handler so the picker and drop still have browser access.
       const files = await acquire();
       if (signal.aborted) return;
-      return loadFiles(files.map(x => x.file), files.map(x => x.handle));
+      return loadSources(files);
     } catch (e) {
       if (!signal.aborted) throw e;
     }
-  }, [loadFiles]);
+  }, [loadSources]);
 
   const openSession = useCallback(async (id: string, acquire?: CaptureSource) => {
     if (sessionMutations.current.has(id)) return;
@@ -488,21 +508,20 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     const { capRecs: recs, captureFiles: known } = latest.current;
     const wanted = (fingerprints ?? recs.map(r => r.fingerprint)).flatMap(fp => {
       const h = known.get(fp);
-      return h ? [{ h, name: recs.find(r => r.fingerprint === fp)?.fileName ?? h.name }] : [];
+      return h ? [{ h, fp, name: recs.find(r => r.fingerprint === fp)?.fileName ?? h.name }] : [];
     });
     setLoadError(null);
-    const files: File[] = [];
-    const handles: CaptureFileHandle[] = [];
+    const sources: CaptureLoad[] = [];
     const errors: string[] = [];
     // One at a time: each may need the browser to ask for access.
-    for (const { h, name } of wanted) {
-      try { files.push(await reopenCaptureFile(h)); handles.push(h); }
+    for (const { h, fp, name } of wanted) {
+      try { sources.push({ file: await reopenCaptureFile(h), handle: h, reloadFingerprint: fp }); }
       catch (e) { errors.push(`${name}: ${message(e)}`); }
     }
     if (gen.current !== g) return;
-    if (files.length > 0) await loadFiles(files, handles);
+    if (sources.length > 0) await loadSources(sources);
     if (gen.current === g && errors.length > 0) setLoadError(prev => [prev, ...errors].filter(Boolean).join('\n'));
-  }, [loadFiles]);
+  }, [loadSources]);
 
   // Dev only: `?load=es-lab.jsonl` opens a session named "dev" with that fixture.
   useEffect(() => {
@@ -601,19 +620,22 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     }
     const batch = [...edits.values()];
     state.latest = [...state.latest.filter(v => !edits.has(storedVerdictKey(v))), ...batch];
-    const changed = field === 'both' ? ['status', 'note'] : [field];
-    const fields = [...edits.keys()].flatMap(key => changed.map(name => `verdict:${key}:${name}`));
+    const changed: VerdictField[] = field === 'both' ? ['status', 'note'] : [field];
+    const fields = [...edits.keys()].flatMap(key => changed.map(name => verdictEditKey(key, name)));
     let written: Verdict[] = [];
     return queueEdit(s.id, state, fields, signal => {
       // An unchanged field comes from the committed row. A failed status edit must not ride along with a later note.
-      written = batch.map(v => {
+      written = batch.flatMap(v => {
         const saved = state.stored.get(storedVerdictKey(v));
-        return {
+        // Returning to the committed note resolves only its failure and needs no write.
+        if (field === 'note' && v.note === (saved?.note ?? '')) return [];
+        return [{
           ...v,
           status: field === 'note' ? saved?.status ?? 'unreviewed' : v.status,
           note: field === 'status' ? saved?.note ?? '' : v.note,
-        };
+        }];
       });
+      if (written.length === 0) return Promise.resolve();
       return written.length === 1 ? store.setVerdict(written[0]!, signal) : store.setVerdicts(written, signal);
     }, error => {
       if (!error) for (const v of written) state.stored.set(storedVerdictKey(v), v);
@@ -627,7 +649,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       setAllVerdicts(state.latest);
       if (error instanceof StoreTimeout) setStoreError('Could not confirm the verdict was saved (the store is not responding); it may still be saved.');
       else if (error) report('Could not save the verdict', error);
-      else setSession(cur => (cur && cur.updated < updated ? { ...cur, updated } : cur));
+      else if (written.length > 0) setSession(cur => (cur && cur.updated < updated ? { ...cur, updated } : cur));
     });
   }, [store, queueEdit, report]);
 
@@ -671,6 +693,15 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     return (await save([procId], fingerprint, 'note', prev => ({ status: prev?.status ?? 'unreviewed', note }))) === null;
   }, [save]);
 
+  const savedNoteAfterFailure = useCallback((procKey: ProcId, fingerprint: string) => {
+    const id = sessionId.current;
+    const key = storedVerdictKey({ fingerprint, procKey });
+    if (id && failedEdits.current.get(id)?.has(verdictEditKey(key, 'note'))) {
+      return verdictState.current?.stored.get(key)?.note ?? '';
+    }
+    return undefined;
+  }, []);
+
   const addRoutine = useCallback(async (img: Image): Promise<boolean> => {
     const sid = sessionId.current;
     const key = programKey(img);
@@ -712,7 +743,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     session, capRecs, captures, active, capture, view, allVerdicts, prepareExport, registerNoteFlush, verdicts, routine, routineKeys, triage,
     triageOrigin, returnToTriage, lastVerdict, undoLastVerdict,
     selected, selectedItem, focusId: focus?.id ?? null, focusNonce: focus?.n ?? 0, triageFilters, updateTriageFilters, progress, loadError, exportOpts, setExportOpts, openSession, closeSession, loadFiles, loadFilesFrom, captureFiles, reloadCaptures, setActive, setView: changeView,
-    setVerdict, toggleVerdict, setNote, addRoutine, removeRoutine, selectProc, selectItem, showInTree,
+    setVerdict, toggleVerdict, setNote, savedNoteAfterFailure, addRoutine, removeRoutine, selectProc, selectItem, showInTree,
   };
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }

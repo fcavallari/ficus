@@ -26,6 +26,7 @@ const MAX_INDENT = 16;
 const OPEN = 16;
 const BUCKETS = 240;
 const MIN_SPAN = 5;
+const ACTIVITY_LABEL = 'Activity in shown lanes';
 /** Moments per second while replaying. */
 const SPEEDS = [{ label: 'Slow', n: 1.5 }, { label: 'Normal', n: 5 }, { label: 'Fast', n: 20 }] as const;
 const MODES: { value: ParentMode; label: string }[] = [
@@ -41,7 +42,7 @@ const SCOPES: { value: LaneScope; label: string }[] = [
 
 type Win = readonly [number, number];
 
-/** Event density over the whole capture, and where the flagged events sit, for the overview strip. */
+/** Event density and flagged events in the shown lanes, binned across the timeline's full time range. */
 function overviewOf(L: Lanes): { counts: number[]; max: number; flags: { at: number; s: Severity }[] } {
   const counts = new Array<number>(BUCKETS).fill(0);
   const worst = new Map<number, Severity>();
@@ -330,15 +331,16 @@ function TimelineInner({ cap, queue }: { cap: LoadedCapture; queue: QueueItem[] 
           </div>
           <div className="tl-overview">
             <span className="tl-win muted small" style={{ width: LABEL_W - 12 }}>
-              {whole ? `Whole capture, ${fmtSpan(L.t1 - L.t0)}` : `${clockOf(w[0], utc, fine)} to ${clockOf(w[1], utc, fine)}, ${fmtSpan(w[1] - w[0])}`}{utc ? ' UTC' : ''}
+              <span aria-hidden="true">{ACTIVITY_LABEL}</span>
+              {whole ? `Full time range, ${fmtSpan(L.t1 - L.t0)}` : `${clockOf(w[0], utc, fine)} to ${clockOf(w[1], utc, fine)}, ${fmtSpan(w[1] - w[0])}`}{utc ? ' UTC' : ''}
               <span className="tl-zoom">
                 <button className="small-btn" onClick={() => { zoom(2); }} disabled={whole} aria-label="Zoom out" title="Zoom out">−</button>
                 <button className="small-btn" onClick={() => { zoom(0.5); }} aria-label="Zoom in" title="Zoom in (or drag across the strip)">+</button>
-                <button className="small-btn" onClick={() => { setWin([L.t0, L.t1]); }} disabled={whole}>Whole</button>
+                <button className="small-btn" onClick={() => { setWin([L.t0, L.t1]); }} disabled={whole}>Full range</button>
                 <button className="small-btn" onClick={fitSelected} disabled={selLane < 0} title="Zoom to the selected process's lifetime">Fit selected</button>
               </span>
             </span>
-            <svg width={chartW} height={34} className="ov-svg" role="img" aria-label="Activity over the whole capture: drag across it to zoom to that stretch"
+            <svg width={chartW} height={34} className="ov-svg" role="img" aria-label={`${ACTIVITY_LABEL}. Drag across the strip to zoom in.`}
               onPointerDown={onBrushDown} onPointerMove={onBrushMove} onPointerUp={onBrushUp} onPointerCancel={onBrushUp}>
               {overview.counts.map((n, b) => n > 0 && (
                 <rect key={b} className="ov-bar" x={(b / BUCKETS) * chartW} width={Math.max(1, chartW / BUCKETS - 0.5)}

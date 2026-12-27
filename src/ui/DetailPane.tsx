@@ -319,16 +319,18 @@ const NOTE_DEBOUNCE_MS = 500;
 function Note({ vkey, fingerprint, saved, noteRef }: {
   vkey: string; fingerprint: string; saved: string; noteRef: RefObject<HTMLTextAreaElement | null>;
 }) {
-  const { registerNoteFlush, setNote } = useSession();
+  const { registerNoteFlush, setNote, savedNoteAfterFailure } = useSession();
   const [text, setText] = useState(saved);
   const textRef = useRef(saved);
   const savedRef = useRef(saved);
+  const edited = useRef(false);
   const pending = useRef<{ text: string } | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const discardRef = useRef<HTMLButtonElement>(null);
   // The latest saver, read when a save fires. The note never carries a status: setNote keeps whatever verdict is current
   // when the write runs (a click on Confirm may have come after the first keystroke, and its write may still be open).
-  const live = useRef({ setNote });
-  live.current = { setNote };
+  const live = useRef({ setNote, savedNoteAfterFailure });
+  live.current = { setNote, savedNoteAfterFailure };
   // The saved note changing from outside (another save) is not a local edit.
   useEffect(() => { savedRef.current = saved; }, [saved]);
 
@@ -336,7 +338,12 @@ function Note({ vkey, fingerprint, saved, noteRef }: {
     clearTimeout(timer.current);
     timer.current = undefined;
     const text = textRef.current;
-    if (text === (pending.current?.text ?? savedRef.current)) return;
+    const failed = live.current.savedNoteAfterFailure(vkey, fingerprint);
+    const changed = edited.current;
+    edited.current = false;
+    if (text === pending.current?.text) return;
+    // A deliberate return to the saved text clears this note's failure. Mounting or blurring it alone does not.
+    if (!pending.current && text === (failed ?? savedRef.current) && (failed === undefined || !changed)) return;
     const request = { text };
     pending.current = request;
     void live.current.setNote(vkey, text, fingerprint).then(committed => {
@@ -353,17 +360,33 @@ function Note({ vkey, fingerprint, saved, noteRef }: {
     return () => { unregister(); window.removeEventListener('pagehide', f); f(); };
   }, [registerNoteFlush]);
 
+  const edit = (value: string) => {
+    setText(value);
+    textRef.current = value;
+    edited.current = true;
+  };
+  const discard = () => {
+    const saved = savedNoteAfterFailure(vkey, fingerprint);
+    if (saved === undefined) return;
+    edit(saved);
+    flush.current();
+  };
+
   return (
-    <label className="note-label">Note
-      <textarea ref={noteRef} rows={3} value={text}
-        onChange={e => {
-          setText(e.target.value);
-          textRef.current = e.target.value;
-          clearTimeout(timer.current);
-          timer.current = setTimeout(flush.current, NOTE_DEBOUNCE_MS);
-        }}
-        onBlur={flush.current} />
-    </label>
+    <>
+      <label className="note-label">Note
+        <textarea ref={noteRef} rows={3} value={text}
+          onChange={e => {
+            edit(e.target.value);
+            clearTimeout(timer.current);
+            timer.current = setTimeout(flush.current, NOTE_DEBOUNCE_MS);
+          }}
+          onBlur={e => { if (!discardRef.current || e.relatedTarget !== discardRef.current) flush.current(); }} />
+      </label>
+      {savedNoteAfterFailure(vkey, fingerprint) !== undefined && (
+        <button ref={discardRef} className="link small" onClick={discard}>Discard failed note edit</button>
+      )}
+    </>
   );
 }
 
@@ -371,6 +394,7 @@ function Actions({ vkey, p, status, statusLabel = 'Verdict', noteRef }: {
   vkey: string; p: Process | null; status: GroupVerdictStatus; statusLabel?: string; noteRef: RefObject<HTMLTextAreaElement | null>;
 }) {
   const c = useSession();
+  const showShortcuts = c.view === 'triage';
   const fingerprint = c.active ?? '';
   const verdict = c.verdicts.get(vkey);
   const img = p ? latestImage(p) : undefined;
@@ -381,18 +405,22 @@ function Actions({ vkey, p, status, statusLabel = 'Verdict', noteRef }: {
     <Section id="d-actions" title="Actions">
       <p className="small status-line"><span className="muted">{statusLabel}: </span><strong className={`st-${status}`}>{VERDICT_LABEL[status]}</strong></p>
       <div className="row">
-        <button className="primary" aria-pressed={status === 'confirmed'} onClick={() => { void c.toggleVerdict(vkey, 'confirmed'); }}>Mark suspicious <kbd>c</kbd></button>
-        <button aria-pressed={status === 'benign'} onClick={() => { void c.toggleVerdict(vkey, 'benign'); }}>Mark benign <kbd>b</kbd></button>
+        <button className="primary" aria-pressed={status === 'confirmed'} onClick={() => { void c.toggleVerdict(vkey, 'confirmed'); }}>Mark suspicious{showShortcuts && <> <kbd>c</kbd></>}</button>
+        <button aria-pressed={status === 'benign'} onClick={() => { void c.toggleVerdict(vkey, 'benign'); }}>Mark benign{showShortcuts && <> <kbd>b</kbd></>}</button>
         {p && (pkey !== null && c.routineKeys.has(pkey)
           ? <button onClick={() => { void c.removeRoutine(pkey); }}>Stop treating as routine</button>
           : <button disabled={noIdentity} title={noIdentity ? 'No signing ID, team ID or path: it cannot be told apart from other programs' : undefined}
               onClick={() => { if (img) void c.addRoutine(img); }}>Treat as routine</button>)}
-        {p && <button onClick={() => { c.showInTree(p.id, c.view === 'triage' ? vkey : undefined); }}>Show in tree <kbd>t</kbd></button>}
+        {p && <button onClick={() => { c.showInTree(p.id, showShortcuts ? vkey : undefined); }}>Show in tree{showShortcuts && <> <kbd>t</kbd></>}</button>}
       </div>
       {p && <p className="muted small">“Treat as routine” hides every run of this program, in every capture of this session, except rows with a high or persistence finding.</p>}
       {keptWhy && <p className="small warn">This program is marked routine, but this row stays visible: {keptWhy}.</p>}
       <Note key={`${fingerprint}:${vkey}`} vkey={vkey} fingerprint={fingerprint} saved={verdict?.note ?? ''} noteRef={noteRef} />
-      <p className="muted small">Press <kbd>n</kbd> to jump to the note. Press the same verdict again to clear it once every member of the row has it. Press <kbd>u</kbd> to undo the last verdict you set.</p>
+      <p className="muted small">
+        {showShortcuts && <>Press <kbd>n</kbd> to jump to the note. </>}
+        Press the same verdict again to clear it once every member of the row has it.
+        {showShortcuts && <> Press <kbd>u</kbd> to undo the last verdict you set.</>}
+      </p>
     </Section>
   );
 }

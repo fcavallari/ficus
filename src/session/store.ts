@@ -4,7 +4,7 @@ import type { Severity } from '../rules/rules';
 export type Status = 'unreviewed' | 'confirmed' | 'benign';
 export interface Session { id: string; name: string; created: string; updated: string }
 export interface CaptureRec { sessionId: string; fingerprint: string; fileName: string; size: number;
-  events: number; processes: number; flagged: number; added: string }
+  events: number; processes: number; flagged: number; added: string; contentHash?: string }
 export interface VerdictSnapshot { name: string; path: string | null; args: string[] | null;
   ruleIds: string[]; severity: Severity | null; startTime: string | null }
 /** `procKey` is the process's ProcId (its first token). */
@@ -12,8 +12,13 @@ export interface Verdict { sessionId: string; fingerprint: string; procKey: stri
   note: string; updated: string; snapshot: VerdictSnapshot }
 export interface RoutineRec { sessionId: string; programKey: string; label: string; added: string }
 
+export class SessionRevisionChanged extends Error {
+  constructor() { super('This session changed while you were reviewing the backup.'); }
+}
+
 export interface Store {
   listSessions(): Promise<Session[]>;
+  readSession(id: string): Promise<{ session: Session; captures: CaptureRec[]; verdicts: Verdict[]; routine: RoutineRec[] } | null>;
   createSession(name: string): Promise<Session>;
   renameSession(id: string, name: string): Promise<void>;
   /** Bumps `updated` to now (a capture was added or a verdict changed). No-op for an unknown id. */
@@ -35,9 +40,9 @@ export interface Store {
   importAll(name: string, captures: CaptureRec[], verdicts: Verdict[], routine: RoutineRec[]): Promise<Session>;
   /**
    * Swaps the captures, verdicts and routine marks of session `id` for these, in ONE transaction: all or nothing. The
-   * session keeps its id and name; `updated` becomes now. Rejects for an unknown id.
+   * session keeps its id and name and advances its revision. Rejects for an unknown id or a mismatched revision.
    */
-  replaceAll(id: string, captures: CaptureRec[], verdicts: Verdict[], routine: RoutineRec[]): Promise<void>;
+  replaceAll(id: string, captures: CaptureRec[], verdicts: Verdict[], routine: RoutineRec[], expectedUpdated?: string): Promise<void>;
 }
 
 interface Schema extends DBSchema {
@@ -61,6 +66,10 @@ function newId(): string {
 }
 
 const now = (): string => new Date().toISOString();
+
+/** Use the updated timestamp as a revision even when writes share a clock tick or the clock moves back. */
+const nextUpdated = (previous: string): string =>
+  new Date(Math.max(Date.now(), (Date.parse(previous) || 0) + 1)).toISOString();
 
 const abortTransaction = (tx: { abort(): void }): void => {
   try { tx.abort(); } catch { /* the transaction already ended */ }
@@ -114,7 +123,7 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
         if ((await routine.getKey(key)) === undefined) return;
         await routine.delete(key);
       }
-      if (session) await sessions.put({ ...session, updated: now() });
+      if (session) await sessions.put({ ...session, updated: nextUpdated(session.updated) });
     };
     try {
       await Promise.all([tx.done, change()]);
@@ -145,7 +154,7 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
       const session = await sessions.get(first.sessionId);
       if (!session) throw new Error(`no such session: ${first.sessionId}`);
       for (const verdict of verdicts) pending.push(rows.put(verdict));
-      pending.push(sessions.put({ ...session, updated: now() }));
+      pending.push(sessions.put({ ...session, updated: nextUpdated(session.updated) }));
       await Promise.all(pending);
     } catch (e) {
       abort();
@@ -161,6 +170,18 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
       const all = await (await conn()).getAll('sessions');
       return all.sort((a, b) => b.updated.localeCompare(a.updated) || a.id.localeCompare(b.id));
     },
+    async readSession(id) {
+      const tx = (await conn()).transaction(['sessions', 'captures', 'verdicts', 'routine'], 'readonly');
+      const range = prefixRange(id);
+      const [session, captures, verdicts, routine] = await Promise.all([
+        tx.objectStore('sessions').get(id),
+        tx.objectStore('captures').getAll(range),
+        tx.objectStore('verdicts').getAll(range),
+        tx.objectStore('routine').getAll(range),
+        tx.done,
+      ]);
+      return session ? { session, captures, verdicts, routine } : null;
+    },
     async createSession(sessionName) {
       const t = now();
       const s: Session = { id: newId(), name: sessionName, created: t, updated: t };
@@ -170,13 +191,13 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
     async renameSession(id, sessionName) {
       const tx = (await conn()).transaction('sessions', 'readwrite');
       const s = await tx.store.get(id);
-      if (s) await tx.store.put({ ...s, name: sessionName, updated: now() });
+      if (s) await tx.store.put({ ...s, name: sessionName, updated: nextUpdated(s.updated) });
       await tx.done;
     },
     async touchSession(id) {
       const tx = (await conn()).transaction('sessions', 'readwrite');
       const s = await tx.store.get(id);
-      if (s) await tx.store.put({ ...s, updated: now() });
+      if (s) await tx.store.put({ ...s, updated: nextUpdated(s.updated) });
       await tx.done;
     },
     async deleteSession(id) {
@@ -190,10 +211,18 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
       ]);
     },
     async upsertCapture(rec) {
-      const tx = (await conn()).transaction('captures', 'readwrite');
-      const prev = await tx.store.get([rec.sessionId, rec.fingerprint]);
-      await tx.store.put(prev ? { ...rec, added: prev.added } : rec);
-      await tx.done;
+      const tx = (await conn()).transaction(['sessions', 'captures'], 'readwrite');
+      const captures = tx.objectStore('captures');
+      const sessions = tx.objectStore('sessions');
+      const [prev, session] = await Promise.all([
+        captures.get([rec.sessionId, rec.fingerprint]),
+        sessions.get(rec.sessionId),
+      ]);
+      await Promise.all([
+        captures.put(prev ? { ...rec, added: prev.added } : rec),
+        session && sessions.put({ ...session, updated: nextUpdated(session.updated) }),
+        tx.done,
+      ]);
       return prev ? 'updated' : 'added';
     },
     listCaptures: async sessionId => (await conn()).getAll('captures', prefixRange(sessionId)),
@@ -224,13 +253,14 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
       }
       return s;
     },
-    async replaceAll(id, captures, verdicts, routine) {
+    async replaceAll(id, captures, verdicts, routine, expectedUpdated) {
       const tx = (await conn()).transaction(['sessions', 'captures', 'verdicts', 'routine'], 'readwrite');
       const pending: Promise<unknown>[] = [tx.done];
       try {
         const s = await tx.objectStore('sessions').get(id);
         if (!s) throw new Error(`no such session: ${id}`);
-        pending.push(tx.objectStore('sessions').put({ ...s, updated: now() }));
+        if (expectedUpdated !== undefined && s.updated !== expectedUpdated) throw new SessionRevisionChanged();
+        pending.push(tx.objectStore('sessions').put({ ...s, updated: nextUpdated(s.updated) }));
         pending.push(tx.objectStore('captures').delete(prefixRange(id)));
         pending.push(tx.objectStore('verdicts').delete(prefixRange(id)));
         pending.push(tx.objectStore('routine').delete(prefixRange(id)));

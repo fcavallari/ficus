@@ -103,7 +103,7 @@ beforeEach(() => {
   globalThis.indexedDB = new IDBFactory();   // App opens the default DB: isolate every test
   user = userEvent.setup();
   runLoadMock.mockReset();
-  runLoadMock.mockImplementation((file, onProgress) => loadCapture(nodeFile(file.name as LabName), onProgress));
+  runLoadMock.mockImplementation((file, onProgress, _signal, previous) => loadCapture(nodeFile(file.name as LabName), onProgress, previous));
   Object.defineProperty(navigator, 'storage', {
     configurable: true,
     value: { persist: vi.fn().mockResolvedValue(true), persisted: vi.fn().mockResolvedValue(false) },
@@ -945,9 +945,10 @@ function renderTriage(cap: LoadedCapture, opts: { routineKeys?: Set<string> } = 
     // The real toggle reads the status when it runs; here the harness's current verdicts stand in for that.
     const toggleVerdict = (id: string, pressed: 'confirmed' | 'benign') =>
       (mocks.setVerdict as (...a: unknown[]) => unknown)(id, toggleStatus(verdicts.get(id)?.status ?? 'unreviewed', pressed), undefined);
-    const value = { capture: cap, active: cap.fingerprint, captures: new Map([[cap.fingerprint, cap]]), triage, verdicts,
+    const value = { view: 'triage', capture: cap, active: cap.fingerprint, captures: new Map([[cap.fingerprint, cap]]), triage, verdicts,
       // What the report button on the overview reads.
       session: { id: 's', name: 'lab', created: 't', updated: 't' }, capRecs: [], allVerdicts: [], registerNoteFlush,
+      savedNoteAfterFailure: () => undefined,
       exportOpts: { includeEnv: false, redactArgs: false }, setExportOpts: vi.fn(),
       routineKeys, selected, selectedItem, toggleVerdict,
       selectProc: (id: string | null) => { setSelected(id); setSelectedItem(null); },
@@ -1364,6 +1365,58 @@ test('a successful verdict change does not clear an unsaved note on the same pro
   await user.click(screen.getByRole('button', { name: 'Save session' }));
   await waitFor(() => { expect(URL.createObjectURL).toHaveBeenCalledOnce(); });
   expect(await readBlob(vi.mocked(URL.createObjectURL).mock.calls[0]![0] as Blob)).toContain('unsaved note');
+});
+
+test.each(['revert', 'discard'] as const)('can %s a failed note edit and export the saved note', async action => {
+  const store = await openStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  await act(async () => { await ctx.setVerdict(id, 'confirmed', 'last saved note'); });
+  act(() => { ctx.selectProc(id); });
+  const note = () => screen.getByRole('textbox', { name: 'Note' });
+  const write = vi.spyOn(store, 'setVerdict').mockRejectedValue(new Error('disk full'));
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+  await act(async () => {
+    fireEvent.change(note(), { target: { value: 'failed draft' } });
+    fireEvent.blur(note());
+  });
+  expect(await screen.findByText(/Could not save the verdict.*disk full/)).toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Save session' }));
+  expect(await screen.findByText(/Export blocked.*unsaved/i)).toBeInTheDocument();
+  expect(URL.createObjectURL).not.toHaveBeenCalled();
+  if (action === 'discard') {
+    await act(async () => { ctx.selectProc(null); });
+    act(() => { ctx.selectProc(id); });
+    expect(note()).toHaveValue('last saved note');
+  }
+  write.mockClear();
+  if (action === 'revert') fireEvent.change(note(), { target: { value: 'last saved note' } });
+  else await user.click(screen.getByRole('button', { name: 'Discard failed note edit' }));
+  await user.click(screen.getByRole('button', { name: 'Save session' }));
+  await waitFor(() => { expect(URL.createObjectURL).toHaveBeenCalledOnce(); });
+  expect(note()).toHaveValue('last saved note');
+  expect(write).not.toHaveBeenCalled();
+  expect(await store.listVerdicts(sid)).toMatchObject([{ procKey: id, status: 'confirmed', note: 'last saved note' }]);
+  const exported = JSON.parse(await readBlob(vi.mocked(URL.createObjectURL).mock.calls[0]![0] as Blob));
+  expect(exported.verdicts).toMatchObject([{ procKey: id, status: 'confirmed', note: 'last saved note' }]);
+});
+
+test('discarding a failed note keeps export blocked by a failed verdict for the same process', async () => {
+  const store = await openStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  vi.spyOn(store, 'setVerdict').mockRejectedValue(new Error('disk full'));
+  await act(async () => {
+    await ctx.setVerdict(id, 'confirmed');
+    await ctx.setNote(id, 'failed draft', ctx.active!);
+    ctx.selectProc(id);
+  });
+  await user.click(screen.getByRole('button', { name: 'Discard failed note edit' }));
+  await waitFor(() => { expect(screen.queryByRole('button', { name: 'Discard failed note edit' })).not.toBeInTheDocument(); });
+  await expect(ctx.prepareExport(sid)(async () => undefined)).rejects.toThrow(/unsaved edits/);
 });
 
 test('export flushes a note still waiting for its debounce', async () => {
@@ -2114,7 +2167,7 @@ test('a parent cycle shows as a grey "unreachable (parent cycle)" group that lis
     const [selected, setSelected] = useState<string | null>(null);
     const triage = useMemo(() => applyRoutine(cap.analysis, cap.model, new Set()), []);
     const value = { capture: cap, active: 'cyc', captures: new Map(), triage, verdicts: new Map(), routineKeys: new Set(), selected, selectProc: setSelected,
-      focusId: null, focusNonce: 0, showInTree: vi.fn() } as unknown as SessionCtx;
+      focusId: null, focusNonce: 0, showInTree: vi.fn(), savedNoteAfterFailure: () => undefined } as unknown as SessionCtx;
     return <SessionContext.Provider value={value}><TreeView /></SessionContext.Provider>;
   }
   render(<Harness />);
@@ -2246,12 +2299,58 @@ test('"Open without it" opens the session as this browser holds it', async () =>
   expect((await store.listVerdicts(s.id)).map(v => v.status)).toEqual(['confirmed']);
 });
 
-test('a saved copy older than this browser’s changes is offered with a warning that they would be lost', async () => {
-  const { s, dir } = await savedCopyThatDiffers();
-  dir.files[saveFileName(s)]!.lastModified = Date.parse(s.updated) - 60_000;
+test('an older backup warns about newer edits even when the file has a newer timestamp', async () => {
+  const { store, s, dir } = await savedCopyThatDiffers();
+  const [current] = await store.listVerdicts(s.id);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(dir.files[saveFileName(s)]!.lastModified - 1);
+    await store.setVerdict({ ...current!, note: 'newer local note' });
+  } finally { vi.useRealTimers(); }
+
   render(<App />);
   await user.click(await screen.findByRole('button', { name: 'lab' }));
-  expect(await screen.findByText(/This browser has changes made after the file was saved; they would be lost/)).toBeInTheDocument();
+  expect(await screen.findByText(/This backup is older than changes in this browser/)).toBeInTheDocument();
+});
+
+test('reimport keeps a note saved by another tab after the prompt appeared', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    const { store, s } = await savedCopyThatDiffers();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'lab' }));
+    const offer = await screen.findByRole('region', { name: 'Saved copy of lab' });
+
+    const editor = await openStore();
+    const [current] = await editor.listVerdicts(s.id);
+    await editor.setVerdict({ ...current!, note: 'saved after the prompt' });
+
+    await user.click(within(offer).getByRole('button', { name: 'Reimport and open' }));
+    expect(await within(offer).findByRole('alert')).toHaveTextContent(/changed while.*review/i);
+    expect(offer).toHaveTextContent('This backup is older than changes in this browser.');
+    expect(await store.listVerdicts(s.id)).toMatchObject([{ status: 'confirmed', note: 'saved after the prompt' }]);
+
+    await user.click(within(offer).getByRole('button', { name: 'Reimport and open' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'lab' })).toBeInTheDocument();
+    expect(await store.listVerdicts(s.id)).toMatchObject([{ status: 'benign', note: 'from the file' }]);
+  } finally { vi.useRealTimers(); }
+});
+
+test('a stale reimport offer opens local data when it now matches the backup', async () => {
+  const { store, s } = await savedCopyThatDiffers();
+  render(<App />);
+  await user.click(await screen.findByRole('button', { name: 'lab' }));
+  const offer = await screen.findByRole('region', { name: 'Saved copy of lab' });
+
+  const editor = await openStore();
+  const [current] = await editor.listVerdicts(s.id);
+  const snapshot = { ...current!.snapshot, args: ['osascript', 'local argument'] };
+  await editor.setVerdict({ ...current!, status: 'benign', note: 'from the file', snapshot });
+
+  await user.click(within(offer).getByRole('button', { name: 'Reimport and open' }));
+  expect(await screen.findByRole('heading', { level: 1, name: 'lab' })).toBeInTheDocument();
+  expect(await store.listVerdicts(s.id)).toMatchObject([{ snapshot }]);
 });
 
 test.each(['addition', 'removal'] as const)('reimport warns when a routine mark %s is newer than the backup', async change => {
@@ -2280,7 +2379,7 @@ test.each(['addition', 'removal'] as const)('reimport warns when a routine mark 
 
     await user.click(open);
     const offer = await screen.findByRole('region', { name: 'Saved copy of lab' });
-    expect(offer).toHaveTextContent('This browser has changes made after the file was saved; they would be lost.');
+    expect(offer).toHaveTextContent('This backup is older than changes in this browser.');
     await user.click(within(offer).getByRole('button', { name: 'Reimport and open' }));
     await screen.findByRole('heading', { level: 1, name: 'lab' });
     expect(await store.listRoutine(s.id)).toEqual(copy.routine);
@@ -2351,6 +2450,59 @@ test('captures added through the browser’s picker are remembered; Reload all c
   await headerShows('111 events');
   await waitFor(() => { expect(screen.queryByText(/^Re-add/)).not.toBeInTheDocument(); });
   for (const h of handles) expect(h.getFile).toHaveBeenCalledTimes(2);
+});
+
+test.each([
+  { change: 'appended bytes', tail: '', sameCapture: true },
+  { change: 'a rewritten partial line', tail: ' ', sameCapture: false },
+])('Reload with $change preserves verdicts only for a verified prefix', async ({ tail, sameCapture }) => {
+  const name = 'synthetic-lab.jsonl';
+  const full = fs.readFileSync(fixture(name), 'utf8');
+  const short = full.split('\n').slice(0, 60).join('\n') + '\n' + tail;
+  const file = (contents: string) => new NodeFile([contents], name) as unknown as File;
+  const handle = fileHandle(name);
+  handle.getFile.mockResolvedValueOnce(file(short)).mockResolvedValue(file(full));
+  handleBrowser([handle]);
+  // jsdom has no worker. Use the real loader on the exact bytes returned by the remembered handle.
+  runLoadMock.mockImplementation((input, progress, _signal, previous) => loadCapture(input, progress, previous));
+
+  const store = await openStore();
+  const sid = await openWith(store);
+  await user.click(screen.getByRole('button', { name: 'Choose capture files' }));
+  await headerShows('60 events');
+  const fingerprint = ctx.active!;
+  const id = firstProc();
+  await act(async () => { await ctx.setVerdict(id, 'confirmed', 'Checked before reload'); });
+  await act(async () => { ctx.closeSession(); });
+  await act(async () => { await ctx.openSession(sid); });
+  expect(ctx.capture).toBeNull();
+
+  await user.click(await screen.findByRole('button', { name: 'Reload all captures' }));
+  await headerShows('111 events');
+  expect(await store.listVerdicts(sid)).toMatchObject([{ fingerprint, status: 'confirmed', note: 'Checked before reload' }]);
+  if (sameCapture) {
+    expect(await store.listCaptures(sid)).toMatchObject([{ fingerprint, events: 111 }]);
+    expect(ctx.active).toBe(fingerprint);
+    expect(ctx.verdicts.get(id)).toMatchObject({ status: 'confirmed', note: 'Checked before reload' });
+    await act(async () => { await ctx.reloadCaptures([fingerprint]); });
+    expect(ctx.active).toBe(fingerprint);
+    expect(ctx.capRecs).toHaveLength(1);
+
+    await act(async () => { await ctx.loadFiles([file(full)]); });
+    expect(ctx.active).toBe(fingerprint);
+    expect(ctx.capRecs).toHaveLength(1);
+    expect(ctx.verdicts.get(id)?.note).toBe('Checked before reload');
+
+    // The shorter file's ordinary fingerprint is still the capture's key. Reload must check the saved size and hash.
+    handle.getFile.mockResolvedValueOnce(file(short));
+    await act(async () => { await ctx.reloadCaptures([fingerprint]); });
+    expect(ctx.loadError).toMatch(/file was shortened/);
+    expect(await store.listCaptures(sid)).toMatchObject([{ fingerprint, events: 111 }]);
+  } else {
+    expect(ctx.capRecs).toHaveLength(2);
+    expect(ctx.active).not.toBe(fingerprint);
+    expect(ctx.verdicts.get(id)).toBeUndefined();
+  }
 });
 
 test('one capture that is not loaded can be reloaded on its own, from the drop zone or the capture list', async () => {
@@ -2721,6 +2873,39 @@ test('header button works when the active capture is not loaded', async () => {
   expect(json.summary.capturesNotLoaded).toBe(1);
   expect(json.summary.rows).toBeGreaterThan(0);
   expect(await screen.findByText(/Left out, not loaded: gone\.jsonl\./)).toBeInTheDocument();
+});
+
+test('only Triage shows its shortcut hints in the selected process pane', async () => {
+  await openWith(await openStore());
+  await drop('synthetic-lab.jsonl');
+  act(() => { ctx.selectProc(firstProc()); });
+  const detail = () => screen.getByRole('region', { name: 'Selected process' });
+  const hints = () => Array.from(detail().querySelectorAll('kbd'), key => key.textContent);
+  expect(hints()).toEqual(['c', 'b', 't', 'n', 'u']);
+
+  for (const view of ['Tree', 'Timeline']) {
+    await user.click(screen.getByRole('tab', { name: view }));
+    expect(hints()).toEqual([]);
+    expect(within(detail()).getByRole('button', { name: 'Mark suspicious' })).toBeEnabled();
+    expect(within(detail()).getByRole('button', { name: 'Mark benign' })).toBeEnabled();
+    expect(within(detail()).getByRole('button', { name: 'Show in tree' })).toBeEnabled();
+    expect(within(detail()).getByRole('textbox', { name: 'Note' })).toBeEnabled();
+  }
+});
+
+test('the Timeline activity strip describes the shown lanes in both flagged and all-process scopes', async () => {
+  await openWith(await openStore());
+  await drop('synthetic-lab.jsonl');
+  await user.click(screen.getByRole('tab', { name: 'Timeline' }));
+  const show = screen.getByRole('combobox', { name: 'Show' });
+  expect(show).toHaveValue('flagged');
+  const expectStripLabel = () => {
+    expect(screen.getByText('Activity in shown lanes')).toBeVisible();
+    expect(screen.getByRole('img', { name: /^Activity in shown lanes/ })).toBeInTheDocument();
+  };
+  expectStripLabel();
+  await user.selectOptions(show, 'all');
+  expectStripLabel();
 });
 
 test('the Timeline tab lays out the flagged lineage as lanes, replays moments and opens a lane in the detail pane', async () => {
