@@ -103,7 +103,7 @@ beforeEach(() => {
   globalThis.indexedDB = new IDBFactory();   // App opens the default DB: isolate every test
   user = userEvent.setup();
   runLoadMock.mockReset();
-  runLoadMock.mockImplementation((file, onProgress) => loadCapture(nodeFile(file.name as LabName), onProgress));
+  runLoadMock.mockImplementation((file, onProgress, _signal, previous) => loadCapture(nodeFile(file.name as LabName), onProgress, previous));
   Object.defineProperty(navigator, 'storage', {
     configurable: true,
     value: { persist: vi.fn().mockResolvedValue(true), persisted: vi.fn().mockResolvedValue(false) },
@@ -2397,6 +2397,59 @@ test('captures added through the browser’s picker are remembered; Reload all c
   await headerShows('111 events');
   await waitFor(() => { expect(screen.queryByText(/^Re-add/)).not.toBeInTheDocument(); });
   for (const h of handles) expect(h.getFile).toHaveBeenCalledTimes(2);
+});
+
+test.each([
+  { change: 'appended bytes', tail: '', sameCapture: true },
+  { change: 'a rewritten partial line', tail: ' ', sameCapture: false },
+])('Reload with $change preserves verdicts only for a verified prefix', async ({ tail, sameCapture }) => {
+  const name = 'synthetic-lab.jsonl';
+  const full = fs.readFileSync(fixture(name), 'utf8');
+  const short = full.split('\n').slice(0, 60).join('\n') + '\n' + tail;
+  const file = (contents: string) => new NodeFile([contents], name) as unknown as File;
+  const handle = fileHandle(name);
+  handle.getFile.mockResolvedValueOnce(file(short)).mockResolvedValue(file(full));
+  handleBrowser([handle]);
+  // jsdom has no worker. Use the real loader on the exact bytes returned by the remembered handle.
+  runLoadMock.mockImplementation((input, progress, _signal, previous) => loadCapture(input, progress, previous));
+
+  const store = await openStore();
+  const sid = await openWith(store);
+  await user.click(screen.getByRole('button', { name: 'Choose capture files' }));
+  await headerShows('60 events');
+  const fingerprint = ctx.active!;
+  const id = firstProc();
+  await act(async () => { await ctx.setVerdict(id, 'confirmed', 'Checked before reload'); });
+  await act(async () => { ctx.closeSession(); });
+  await act(async () => { await ctx.openSession(sid); });
+  expect(ctx.capture).toBeNull();
+
+  await user.click(await screen.findByRole('button', { name: 'Reload all captures' }));
+  await headerShows('111 events');
+  expect(await store.listVerdicts(sid)).toMatchObject([{ fingerprint, status: 'confirmed', note: 'Checked before reload' }]);
+  if (sameCapture) {
+    expect(await store.listCaptures(sid)).toMatchObject([{ fingerprint, events: 111 }]);
+    expect(ctx.active).toBe(fingerprint);
+    expect(ctx.verdicts.get(id)).toMatchObject({ status: 'confirmed', note: 'Checked before reload' });
+    await act(async () => { await ctx.reloadCaptures([fingerprint]); });
+    expect(ctx.active).toBe(fingerprint);
+    expect(ctx.capRecs).toHaveLength(1);
+
+    await act(async () => { await ctx.loadFiles([file(full)]); });
+    expect(ctx.active).toBe(fingerprint);
+    expect(ctx.capRecs).toHaveLength(1);
+    expect(ctx.verdicts.get(id)?.note).toBe('Checked before reload');
+
+    // The shorter file's ordinary fingerprint is still the capture's key. Reload must check the saved size and hash.
+    handle.getFile.mockResolvedValueOnce(file(short));
+    await act(async () => { await ctx.reloadCaptures([fingerprint]); });
+    expect(ctx.loadError).toMatch(/file was shortened/);
+    expect(await store.listCaptures(sid)).toMatchObject([{ fingerprint, events: 111 }]);
+  } else {
+    expect(ctx.capRecs).toHaveLength(2);
+    expect(ctx.active).not.toBe(fingerprint);
+    expect(ctx.verdicts.get(id)).toBeUndefined();
+  }
 });
 
 test('one capture that is not loaded can be reloaded on its own, from the drop zone or the capture list', async () => {

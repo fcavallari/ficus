@@ -19,6 +19,7 @@ import { DEFAULT_FILTERS, groupVerdictStatus, toggleStatus, type GroupVerdictSta
 export type View = 'triage' | 'tree' | 'timeline' | 'confirmed';
 export interface Progress { fileName: string; bytes: number; total: number }
 type CaptureSource = () => Promise<Sourced[]>;
+type CaptureLoad = Sourced & { reloadFingerprint?: string };
 /** The last verdict pressed (button or key), so it can be taken back: on which capture, from what, to what. */
 export interface LastVerdict {
   procKey: string; fingerprint: string; from: GroupVerdictStatus; to: Status; name: string;
@@ -386,14 +387,28 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   }, [store, mutateSession, refreshSessions]);
 
   /** `g` is the session generation the load started under; every state or store write re-checks it. */
-  const loadOne = useCallback(async (sid: string, g: number, signal: AbortSignal, file: File, handle: CaptureFileHandle | null): Promise<void> => {
+  const loadOne = useCallback(async (sid: string, g: number, signal: AbortSignal, source: CaptureLoad): Promise<void> => {
+    const { file, handle, reloadFingerprint } = source;
     const live = () => gen.current === g;
     setProgress({ fileName: file.name, bytes: 0, total: file.size });
-    const cap = await runLoad(file, (bytes, total) => { if (live()) setProgress({ fileName: file.name, bytes, total }); }, signal);
+    const previous = reloadFingerprint === undefined ? undefined
+      : (await store.listCaptures(sid)).find(rec => rec.fingerprint === reloadFingerprint);
+    if (!live()) return;
+    let cap = await runLoad(file, (bytes, total) => { if (live()) setProgress({ fileName: file.name, bytes, total }); }, signal, previous);
     if (!live()) return;   // the user left the session while it was loading: drop the result
+    if (reloadFingerprint === undefined && cap.contentHash !== undefined) {
+      // A file already extended by Reload may have a saved key different from its ordinary fingerprint.
+      const captures = await store.listCaptures(sid);
+      if (!live()) return;
+      const matches = captures.filter(rec => rec.size === cap.size && rec.contentHash === cap.contentHash);
+      if (matches.length === 1 && matches[0]!.fingerprint !== cap.fingerprint) {
+        cap = { ...cap, fingerprint: matches[0]!.fingerprint };
+      }
+    }
     const rec: CaptureRec = {
       sessionId: sid, fingerprint: cap.fingerprint, fileName: cap.fileName || file.name, size: cap.size,
       events: cap.model.stats.events, processes: cap.model.processes.size, flagged: cap.analysis.queue.length, added: now(),
+      ...(cap.contentHash === undefined ? {} : { contentHash: cap.contentHash }),
     };
     // Same fingerprint as a stored capture: the store updates size and counts and keeps the verdicts' key.
     await store.upsertCapture(rec);
@@ -413,9 +428,9 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     setTriageOrigin(null);
   }, [store]);
 
-  const loadFiles = useCallback((files: File[], handles?: (CaptureFileHandle | null)[]): Promise<void> => {
+  const loadSources = useCallback((sources: CaptureLoad[]): Promise<void> => {
     const sid = sessionId.current;
-    if (!sid || files.length === 0) return Promise.resolve();
+    if (!sid || sources.length === 0) return Promise.resolve();
     const g = gen.current;
     const signal = loadAbort.current.signal;   // replaced whenever the generation moves on
     // Serialised: a drop while another file is still parsing waits its turn. A run queued under an older
@@ -424,16 +439,19 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       if (gen.current !== g) return;
       const errors: string[] = [];
       setLoadError(null);
-      for (const [i, file] of files.entries()) {
+      for (const source of sources) {
         if (gen.current !== g) return;
-        try { await loadOne(sid, g, signal, file, handles?.[i] ?? null); }
-        catch (e) { errors.push(files.length > 1 ? `${file.name}: ${message(e)}` : message(e)); }
+        try { await loadOne(sid, g, signal, source); }
+        catch (e) { errors.push(sources.length > 1 ? `${source.file.name}: ${message(e)}` : message(e)); }
       }
       if (gen.current === g) { setProgress(null); setLoadError(errors.length ? errors.join('\n') : null); }
     };
     queue.current = queue.current.then(run);
     return queue.current;
   }, [loadOne]);
+
+  const loadFiles = useCallback((files: File[], handles?: (CaptureFileHandle | null)[]) =>
+    loadSources(files.map((file, i) => ({ file, handle: handles?.[i] ?? null }))), [loadSources]);
 
   const loadFilesFrom = useCallback(async (acquire: CaptureSource): Promise<void> => {
     if (sessionId.current === null) return;
@@ -442,11 +460,11 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       // Start in the original event handler so the picker and drop still have browser access.
       const files = await acquire();
       if (signal.aborted) return;
-      return loadFiles(files.map(x => x.file), files.map(x => x.handle));
+      return loadSources(files);
     } catch (e) {
       if (!signal.aborted) throw e;
     }
-  }, [loadFiles]);
+  }, [loadSources]);
 
   const openSession = useCallback(async (id: string, acquire?: CaptureSource) => {
     if (sessionMutations.current.has(id)) return;
@@ -487,21 +505,20 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     const { capRecs: recs, captureFiles: known } = latest.current;
     const wanted = (fingerprints ?? recs.map(r => r.fingerprint)).flatMap(fp => {
       const h = known.get(fp);
-      return h ? [{ h, name: recs.find(r => r.fingerprint === fp)?.fileName ?? h.name }] : [];
+      return h ? [{ h, fp, name: recs.find(r => r.fingerprint === fp)?.fileName ?? h.name }] : [];
     });
     setLoadError(null);
-    const files: File[] = [];
-    const handles: CaptureFileHandle[] = [];
+    const sources: CaptureLoad[] = [];
     const errors: string[] = [];
     // One at a time: each may need the browser to ask for access.
-    for (const { h, name } of wanted) {
-      try { files.push(await reopenCaptureFile(h)); handles.push(h); }
+    for (const { h, fp, name } of wanted) {
+      try { sources.push({ file: await reopenCaptureFile(h), handle: h, reloadFingerprint: fp }); }
       catch (e) { errors.push(`${name}: ${message(e)}`); }
     }
     if (gen.current !== g) return;
-    if (files.length > 0) await loadFiles(files, handles);
+    if (sources.length > 0) await loadSources(sources);
     if (gen.current === g && errors.length > 0) setLoadError(prev => [prev, ...errors].filter(Boolean).join('\n'));
-  }, [loadFiles]);
+  }, [loadSources]);
 
   // Dev only: `?load=es-lab.jsonl` opens a session named "dev" with that fixture.
   useEffect(() => {

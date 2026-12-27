@@ -7,7 +7,7 @@ const HEAD_BYTES = 4 << 20;
 const CHUNK = 256 << 10;
 
 /** Two independent 32-bit FNV-1a lanes (different offset bases) = a 64-bit non-cryptographic hash. */
-class Fnv64 {
+export class Fnv64 {
   private h1 = 0x811c9dc5;
   private h2 = 0x01000193 ^ 0x9e3779b9;
 

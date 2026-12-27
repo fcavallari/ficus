@@ -4,7 +4,7 @@ import type { Severity } from '../rules/rules';
 export type Status = 'unreviewed' | 'confirmed' | 'benign';
 export interface Session { id: string; name: string; created: string; updated: string }
 export interface CaptureRec { sessionId: string; fingerprint: string; fileName: string; size: number;
-  events: number; processes: number; flagged: number; added: string }
+  events: number; processes: number; flagged: number; added: string; contentHash?: string }
 export interface VerdictSnapshot { name: string; path: string | null; args: string[] | null;
   ruleIds: string[]; severity: Severity | null; startTime: string | null }
 /** `procKey` is the process's ProcId (its first token). */

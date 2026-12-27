@@ -39,6 +39,7 @@ export async function streamObjects(
   onRecord: (text: string, complete: boolean) => void,
   onProgress?: (bytes: number, total: number) => void,
   chunkSize = 4 << 20,
+  onBytes?: (bytes: Uint8Array) => void,
 ): Promise<void> {
   const decoder = new TextDecoder('utf-8');
   const total = blob.size;
@@ -111,7 +112,8 @@ export async function streamObjects(
   };
 
   for (let off = 0; off < total; off += chunkSize) {
-    const buf = await blob.slice(off, Math.min(off + chunkSize, total)).arrayBuffer();
+    const buf = new Uint8Array(await blob.slice(off, Math.min(off + chunkSize, total)).arrayBuffer());
+    onBytes?.(buf);
     scan(decoder.decode(buf, { stream: true }));
     onProgress?.(Math.min(off + chunkSize, total), total);
   }
