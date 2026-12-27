@@ -99,16 +99,13 @@ export function ConfirmedTab() {
   const { save: doExport, error } = saver;
   const { includeEnv, redactArgs } = c.exportOpts;
   const fileName = (fp: string): string => c.capRecs.find(r => r.fingerprint === fp)?.fileName ?? 'unknown capture';
-  // A grouped row's processes are listed once, with how many there are.
-  const folded = foldByRow(c.allVerdicts.filter(v => v.status === 'confirmed'), c.captures)
-    .sort((a, b) => fileName(a.verdict.fingerprint).localeCompare(fileName(b.verdict.fingerprint)) || a.verdict.snapshot.name.localeCompare(b.verdict.snapshot.name));
-  const confirmed = folded.map(f => f.verdict);
-  const repeatsOf = new Map(folded.map(f => [f.verdict, f.repeats]));
+  const confirmed = foldByRow(c.allVerdicts.filter(v => v.status === 'confirmed'), c.captures)
+    .sort(([a], [b]) => fileName(a.fingerprint).localeCompare(fileName(b.fingerprint)) || a.snapshot.name.localeCompare(b.snapshot.name));
 
   /** exportSession adds process details only for loaded captures; a launch item (key `i:…`) has no process, so none to add. */
   const isLaunchItem = (key: string): boolean => key.startsWith('i:');
-  const leftOut = confirmed.filter(v => !isLaunchItem(v.procKey) && !c.captures.has(v.fingerprint)).length;
-  const hasLaunchItems = confirmed.some(v => isLaunchItem(v.procKey));
+  const leftOut = confirmed.filter(([v]) => !isLaunchItem(v.procKey) && !c.captures.has(v.fingerprint)).length;
+  const hasLaunchItems = confirmed.some(([v]) => isLaunchItem(v.procKey));
 
   return (
     <div className="confirmed-tab">
@@ -118,19 +115,28 @@ export function ConfirmedTab() {
           <p className="empty">Nothing marked suspicious yet in this session. Press <kbd>c</kbd> on a row in Triage to give it that verdict.</p>
         ) : (
           <ul className="list" aria-label="Suspicious processes">
-            {confirmed.map(v => (
-              <li key={`${v.fingerprint}|${v.procKey}`} className="confirmed">
-                <div className="row">
-                  {v.snapshot.severity && <span className={`badge sev-${v.snapshot.severity}`} title="Severity when the verdict was saved">{v.snapshot.severity}</span>}
-                  <strong>{v.snapshot.name}</strong>
-                  {(repeatsOf.get(v) ?? 1) > 1 && <span className="reps" title="Identical processes, one row in the queue: the verdict is on all of them">×{repeatsOf.get(v)}</span>}
-                  <span className="chip">{fileName(v.fingerprint)}</span>
-                </div>
-                {v.snapshot.path && <code className="small">{[v.snapshot.path, ...(v.snapshot.args?.slice(1) ?? [])].join(' ')}</code>}
-                {v.snapshot.ruleIds.length > 0 && <div className="muted small">rules: {v.snapshot.ruleIds.join(', ')}</div>}
-                {v.note && <p className="note">{v.note}</p>}
-              </li>
-            ))}
+            {confirmed.map(group => {
+              const [v] = group;
+              const processes = c.captures.get(v.fingerprint)?.model.processes;
+              return (
+                <li key={`${v.fingerprint}|${v.procKey}`} className="confirmed">
+                  <div className="row">
+                    {v.snapshot.severity && <span className={`badge sev-${v.snapshot.severity}`} title="Severity when the verdict was saved">{v.snapshot.severity}</span>}
+                    <strong>{v.snapshot.name}</strong>
+                    {group.length > 1 && <span className="reps" title="Suspicious members of the same queue row">×{group.length}</span>}
+                    <span className="chip">{fileName(v.fingerprint)}</span>
+                  </div>
+                  {v.snapshot.path && <code className="small">{[v.snapshot.path, ...(v.snapshot.args?.slice(1) ?? [])].join(' ')}</code>}
+                  {v.snapshot.ruleIds.length > 0 && <div className="muted small">rules: {v.snapshot.ruleIds.join(', ')}</div>}
+                  {group.filter(member => member.note).map(member => {
+                    const pid = processes?.get(member.procKey)?.pid;
+                    return <p key={member.procKey} className="note">
+                      {pid !== undefined && <span className="muted small">PID {pid} </span>}{member.note}
+                    </p>;
+                  })}
+                </li>
+              );
+            })}
           </ul>
         )}
       </section>

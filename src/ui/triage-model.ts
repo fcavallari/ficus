@@ -34,24 +34,25 @@ export function queueVerdictStatus(q: QueueItem, verdicts: ReadonlyMap<string, V
   return groupVerdictStatus(q.members, id => verdicts.get(id)?.status ?? 'unreviewed');
 }
 
+type RowVerdicts = [Verdict, ...Verdict[]];
+
 /**
- * Verdicts as the screen counts them. Verdicts are stored per process, but the processes of one grouped row are one
- * thing to look at: they fold into one entry (the first one met), with how many verdicts it stands for. A verdict whose
- * capture is not loaded, or whose process is on a row of its own, stays as it is.
+ * Collects the supplied verdicts by queue row, with the first verdict used to display the row.
+ * Verdicts for unloaded captures and standalone items each get their own row.
  */
-export function foldByRow(verdicts: Verdict[], captures: ReadonlyMap<string, LoadedCapture>): { verdict: Verdict; repeats: number }[] {
-  const out: { verdict: Verdict; repeats: number }[] = [];
-  const seen = new Map<string, { verdict: Verdict; repeats: number }>();
+export function foldByRow(verdicts: Verdict[], captures: ReadonlyMap<string, LoadedCapture>): RowVerdicts[] {
+  const out: RowVerdicts[] = [];
+  const seen = new Map<string, RowVerdicts>();
   for (const verdict of verdicts) {
     const cap = captures.get(verdict.fingerprint);
     const row = cap ? queueItemFor(cap.analysis, verdict.procKey) : undefined;
-    if (!row || row.members.length < 2) { out.push({ verdict, repeats: 1 }); continue; }
+    if (!row || row.members.length < 2) { out.push([verdict]); continue; }
     const key = `${verdict.fingerprint}|${row.key}`;
     const entry = seen.get(key);
-    if (entry) { entry.repeats++; continue; }
-    const first = { verdict, repeats: 1 };
-    seen.set(key, first);
-    out.push(first);
+    if (entry) { entry.push(verdict); continue; }
+    const group: RowVerdicts = [verdict];
+    seen.set(key, group);
+    out.push(group);
   }
   return out;
 }

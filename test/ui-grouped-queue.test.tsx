@@ -120,3 +120,20 @@ test('the Suspicious tab lists a confirmed group once, with its count', async ()
   expect(items[0]).toHaveTextContent('×3');
   expect(screen.getByRole('heading', { name: /Marked suspicious in this session/ })).toHaveTextContent('1');
 });
+
+test('the Suspicious tab shows each suspicious group member’s note with its PID', async () => {
+  await open(m, <ConfirmedTab />);
+  await act(async () => {
+    await ctx.setVerdict('200:1', 'confirmed', 'Wrote a launch item');
+    await ctx.setVerdict('201:1', 'confirmed', 'Started a helper');
+    await ctx.setVerdict('202:1', 'benign', 'Expected activity');
+  });
+
+  const list = screen.getByRole('list', { name: 'Suspicious processes' });
+  const items = within(list).getAllByRole('listitem');
+  expect(items).toHaveLength(1);
+  expect(items[0]).toHaveTextContent('×2');
+  expect(items[0]).toHaveTextContent(/PID 200\s+Wrote a launch item/);
+  expect(items[0]).toHaveTextContent(/PID 201\s+Started a helper/);
+  expect(items[0]).not.toHaveTextContent('Expected activity');
+});
