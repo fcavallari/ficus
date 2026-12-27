@@ -837,6 +837,59 @@ test('a note saved while a verdict write is still held keeps the verdict, and th
   expect(ctx.verdicts.get(id)).toMatchObject({ status: 'confirmed', note: 'dropper' });
 }, 60_000);
 
+test('reopening a session with queued verdicts keeps the newest edit in the store', async () => {
+  const { store, real, release, writes } = await heldStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  const fp = ctx.active!;
+  let first!: Promise<void>;
+  let note!: Promise<void>;
+  act(() => {
+    first = ctx.setVerdict(id, 'confirmed');
+    note = ctx.setNote(id, 'reviewed the command line', fp);
+  });
+  act(() => { ctx.closeSession(); });
+  await act(async () => { await ctx.openSession(sid); });
+  await drop('synthetic-lab.jsonl');
+
+  let newest!: Promise<void>;
+  await act(async () => { newest = ctx.setVerdict(id, 'benign'); });
+  // Let any write that bypassed the gate reach IndexedDB before releasing the older writes.
+  await real.listVerdicts(sid, fp);
+  await act(async () => {
+    release();
+    await Promise.all([first, note, newest]);
+  });
+
+  const expected = { status: 'benign', note: 'reviewed the command line' };
+  expect(await real.listVerdicts(sid, fp)).toMatchObject([expected]);
+  expect(writes).toEqual(['confirmed:', 'confirmed:reviewed the command line', 'benign:reviewed the command line']);
+  expect(ctx.verdicts.get(id)).toMatchObject(expected);
+});
+
+test('a session cannot reopen while deletion waits for its verdict writes', async () => {
+  const { store, real, release } = await heldStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  let verdict!: Promise<void>;
+  let deletion!: Promise<void>;
+  act(() => {
+    verdict = ctx.setVerdict(firstProc(), 'confirmed');
+    ctx.closeSession();
+    deletion = ctx.deleteSession(sid);
+  });
+  await act(async () => { await ctx.openSession(sid); });
+  expect(ctx.session).toBeNull();
+
+  await act(async () => {
+    release();
+    await Promise.all([verdict, deletion]);
+  });
+  expect(await real.listSessions()).toEqual([]);
+  expect(await real.listVerdicts(sid)).toEqual([]);
+});
+
 test('pressing a verdict twice while its first write is held toggles back, whatever is rendered', async () => {
   const { store, real, release } = await heldStore();
   const sid = await openWith(store);

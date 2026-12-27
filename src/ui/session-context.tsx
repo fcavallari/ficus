@@ -154,6 +154,14 @@ function settleWithin<T>(p: Promise<T>, ms: number): Promise<T> {
 const now = (): string => new Date().toISOString();
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
+interface SessionVerdicts {
+  /** Includes queued changes so a new edit can keep a note that is still being written. */
+  latest: Verdict[];
+  /** Last saved verdict per capture and process, used for rollback. */
+  stored: Map<string, Verdict>;
+  tail: Promise<void> | null;
+}
+
 /** `maxLoadedBytes` is a test seam: the budget for parsed captures kept in memory (default 300 MB of input files). */
 export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, children }: { store: Store; maxLoadedBytes?: number; children: ReactNode }) {
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -182,20 +190,18 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
 
   // Synchronous mirrors: async actions must see the session that is open NOW, not the one they were created in.
   const sessionId = useRef<string | null>(null);
-  const openToken = useRef(0);
-  /** Bumped whenever the open session changes: work started under an older value must not touch state or the store. */
+  const openRequest = useRef<{ id: string } | null>(null);
+  /** Bumped whenever the open session changes to invalidate its capture loads. */
   const gen = useRef(0);
   /** Aborted (and replaced) with each bump of `gen`: stops the workers still parsing for the session that was left. */
   const loadAbort = useRef(new AbortController());
   const cancelLoads = useCallback(() => { loadAbort.current.abort(); loadAbort.current = new AbortController(); }, []);
   useEffect(() => () => { loadAbort.current.abort(); }, []);
-  /** Session verdicts, updated synchronously so two calls in one tick see each other. */
-  const verdictRef = useRef<Verdict[]>([]);
   const queue = useRef<Promise<void>>(Promise.resolve());
-  /** Verdict writes run one after another in the order they were made, so an older write can never land last. */
-  const writes = useRef<Promise<unknown>>(Promise.resolve());
-  /** The verdict the store last accepted, per `${fingerprint}|${procKey}`: what a failed write goes back to. */
-  const stored = useRef(new Map<string, Verdict>());
+  const verdictState = useRef<SessionVerdicts | null>(null);
+  /** Queues survive navigation. Keep closed sessions here only while they have writes to finish. */
+  const pendingVerdicts = useRef(new Map<string, SessionVerdicts>());
+  const sessionMutations = useRef(new Map<string, Promise<void>>());
   const latest = useRef({ session, capRecs, captures, active, allVerdicts, routine, captureFiles });
   latest.current = { session, capRecs, captures, active, allVerdicts, routine, captureFiles };
 
@@ -253,13 +259,11 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
 
   const closeSession = useCallback(() => {
     sessionId.current = null;
-    openToken.current++;
+    openRequest.current = null;
     gen.current++;
     cancelLoads();
     queue.current = Promise.resolve();
-    writes.current = Promise.resolve();
-    verdictRef.current = [];
-    stored.current = new Map();
+    verdictState.current = null;
     setSession(null); setCapRecs([]); setCaptures(new Map()); setActiveFp(null); setView('triage');
     setAllVerdicts([]); setRoutine([]); setCaptureFiles(new Map()); setSelected(null); setSelectedItem(null); setFocus(null); setTriageFilters(DEFAULT_FILTERS); setProgress(null); setLoadError(null);
     setTriageOrigin(null); setLastVerdict(null);
@@ -272,12 +276,26 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     await refreshSessions();
   }, [store, refreshSessions, report]);
 
+  /** Once a session is being deleted or replaced, drain its writes before changing its stored rows. */
+  const mutateSession = useCallback(async (id: string, mutate: () => Promise<void>) => {
+    if (openRequest.current?.id === id) openRequest.current = null;
+    const previous = sessionMutations.current.get(id);
+    const writes = pendingVerdicts.current.get(id)?.tail;
+    const done = Promise.all([previous?.catch(() => { /* reported by its caller */ }), writes]).then(mutate);
+    sessionMutations.current.set(id, done);
+    try {
+      await done;
+    } finally {
+      if (sessionMutations.current.get(id) === done) sessionMutations.current.delete(id);
+    }
+  }, []);
+
   const deleteSession = useCallback(async (id: string) => {
-    try { await store.deleteSession(id); } catch (e) { report('Could not delete the session', e); return; }
+    try { await mutateSession(id, () => store.deleteSession(id)); } catch (e) { report('Could not delete the session', e); return; }
     if (handlesSupported()) forgetCaptureFiles(id).catch(() => { /* a stray handle only takes a few bytes */ });
     if (sessionId.current === id) closeSession();
     else await refreshSessions();
-  }, [store, closeSession, refreshSessions, report]);
+  }, [store, mutateSession, closeSession, refreshSessions, report]);
 
   const importSessionFile = useCallback(async (file: File) => {
     const data = parseExport(await file.text());
@@ -290,9 +308,9 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   }, [store, refreshSessions]);
 
   const reimport = useCallback(async (id: string, data: SessionExport) => {
-    await reimportSession(store, id, data);
+    await mutateSession(id, () => reimportSession(store, id, data));
     await refreshSessions();
-  }, [store, refreshSessions]);
+  }, [store, mutateSession, refreshSessions]);
 
   /** `g` is the session generation the load started under; every state or store write re-checks it. */
   const loadOne = useCallback(async (sid: string, g: number, signal: AbortSignal, file: File, handle: CaptureFileHandle | null): Promise<void> => {
@@ -359,7 +377,10 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   }, [loadFiles]);
 
   const openSession = useCallback(async (id: string, acquire?: CaptureSource) => {
-    const token = ++openToken.current;
+    if (sessionMutations.current.has(id)) return;
+    const request = { id };
+    openRequest.current = request;
+    const saving = pendingVerdicts.current.get(id);
     let s: Session | undefined;
     let recs: CaptureRec[]; let vs: Verdict[]; let rs: RoutineRec[];
     try {
@@ -367,18 +388,20 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       if (!s) return;
       [recs, vs, rs] = await Promise.all([store.listCaptures(id), store.listVerdicts(id), store.listRoutine(id)]);
     } catch (e) { report('Could not open the session', e); return; }
-    if (token !== openToken.current) return;
+    if (openRequest.current !== request) return;
     gen.current++;   // loads still running for the previous session are now stale: stop their workers
     cancelLoads();
     queue.current = Promise.resolve();   // …and the new session's loads must not wait for them
-    writes.current = Promise.resolve();
     sessionId.current = id;
-    verdictRef.current = vs;
-    stored.current = new Map(vs.map(v => [`${v.fingerprint}|${v.procKey}`, v]));
-    setSession(s); setCapRecs(recs); setAllVerdicts(vs); setRoutine(rs); setCaptureFiles(new Map());
+    // A save could finish while IndexedDB is returning its snapshot. Keep the live verdicts from that queue.
+    const state = pendingVerdicts.current.get(id) ?? saving ?? {
+      latest: vs, stored: new Map(vs.map(v => [`${v.fingerprint}|${v.procKey}`, v])), tail: null,
+    };
+    verdictState.current = state;
+    setSession(s); setCapRecs(recs); setAllVerdicts(state.latest); setRoutine(rs); setCaptureFiles(new Map());
     if (handlesSupported()) {
       // Best-effort: without them the captures are re-added by hand, as in browsers that have no handles.
-      rememberedCaptureFiles(id).then(m => { if (token === openToken.current) setCaptureFiles(m); }, () => { /* see above */ });
+      rememberedCaptureFiles(id).then(m => { if (openRequest.current === request) setCaptureFiles(m); }, () => { /* see above */ });
     }
     setCaptures(new Map()); setActiveFp(null); setView('triage'); setSelected(null); setSelectedItem(null); setFocus(null); setTriageFilters(DEFAULT_FILTERS); setProgress(null); setLoadError(null);
     setTriageOrigin(null); setLastVerdict(null);
@@ -470,21 +493,21 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     [capture, routineKeys]);
 
   /**
-   * Every verdict write goes through here. `change` gets the verdict as it is when the write runs (verdictRef is updated
-   * synchronously, so two calls in one tick see each other) and returns the status and note to store.
+   * Every verdict write goes through here. `change` sees the latest queued edit, so two calls in one tick see each other.
    */
   const save = useCallback(async (
     procId: ProcId, fingerprint: string | undefined, change: (prev: Verdict | undefined) => { status: Status; note: string },
   ): Promise<void> => {
     const { session: s, active, captures: caps } = latest.current;
     const fp = fingerprint ?? active;
+    const state = verdictState.current;
+    if (!s || !fp || !state || sessionId.current !== s.id || sessionMutations.current.has(s.id)) return;
     const cap = fp ? caps.get(fp) : undefined;
     const p = cap?.model.processes.get(procId);
     const queued = cap?.analysis.queue.find(q => q.key === procId);
     const item = !p && cap ? persistenceItem(cap.model, queued?.persistenceId ?? null) : undefined;
     const same = (x: Verdict) => x.fingerprint === fp && x.procKey === procId;
-    const prev = verdictRef.current.find(same);
-    if (!s || !fp) return;
+    const prev = state.latest.find(same);
     let snapshot = prev?.snapshot;   // a capture that is no longer loaded still has the snapshot its verdict was saved with
     if (cap && (p || item)) {
       const img = p ? latestImage(p) : undefined;
@@ -500,31 +523,37 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     if (!snapshot) return;
     const v: Verdict = { sessionId: s.id, fingerprint: fp, procKey: procId, ...change(prev), updated: now(), snapshot };
     // Synchronous, so a second call in the same tick sees this verdict (and its note); undone if the write fails.
-    verdictRef.current = [...verdictRef.current.filter(x => !same(x)), v];
-    const open = () => sessionId.current === s.id;
+    state.latest = [...state.latest.filter(x => !same(x)), v];
+    const open = () => verdictState.current === state;
     const key = `${fp}|${procId}`;
+    const done = (state.tail ?? Promise.resolve()).then(() => settleWithin(store.setVerdict(v), WRITE_TIMEOUT_MS));
+    const tail = done.catch(() => { /* reported below, by the call that made it */ });
+    state.tail = tail;
+    pendingVerdicts.current.set(s.id, state);
     try {
-      const done = writes.current.then(() => settleWithin(store.setVerdict(v), WRITE_TIMEOUT_MS));
-      writes.current = done.catch(() => { /* reported below, by the call that made it */ });
       await done;
-      if (open()) stored.current.set(key, v);
+      state.stored.set(key, v);
     } catch (e) {
+      // Back to what the store holds. A newer queued edit is responsible for its own result.
+      if (state.latest.includes(v)) {
+        const last = state.stored.get(key);
+        state.latest = [...state.latest.filter(x => x !== v), ...(last ? [last] : [])];
+        if (open()) setAllVerdicts(state.latest);
+      }
       if (open()) {
-        // Back to what the store holds, not to the previous in-memory verdict: that one may itself never have been saved.
-        // A later write built on this one (still queued) is the current verdict and answers for itself when it settles.
-        if (verdictRef.current.includes(v)) {
-          const last = stored.current.get(key);
-          verdictRef.current = [...verdictRef.current.filter(x => x !== v), ...(last ? [last] : [])];
-          setAllVerdicts(verdictRef.current);
-        }
         if (e instanceof WriteTimeout) setStoreError('Could not confirm the verdict was saved (the store is not responding); it may still be saved.');
         else report('Could not save the verdict', e);
       }
       return;
+    } finally {
+      if (state.tail === tail) {
+        state.tail = null;
+        pendingVerdicts.current.delete(s.id);
+      }
     }
     if (open()) {
-      setAllVerdicts(verdictRef.current);
-      setSession(cur => (cur ? { ...cur, updated: v.updated } : cur));
+      setAllVerdicts(state.latest);
+      setSession(cur => (cur && cur.updated < v.updated ? { ...cur, updated: v.updated } : cur));
     }
     store.touchSession(s.id).catch(() => { /* best-effort: only the "updated" time is lost */ });
   }, [store, report]);
@@ -540,7 +569,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     const cap = fp ? latest.current.captures.get(fp) : undefined;
     const row = cap ? queueItemFor(cap.analysis, procId) : undefined;
     const covered = row && row.members.length > 1 ? row.members : [procId];
-    const statusOf = (id: ProcId): Status => verdictRef.current.find(x => x.fingerprint === fp && x.procKey === id)?.status ?? 'unreviewed';
+    const statusOf = (id: ProcId): Status => verdictState.current?.latest.find(x => x.fingerprint === fp && x.procKey === id)?.status ?? 'unreviewed';
     const restore = covered.map(id => ({ procKey: id, status: statusOf(id) }));
     const from = statusOf(covered[0]!);
     const to = toggleStatus(from, pressed);
@@ -551,7 +580,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       return { status: to, note: prev?.note ?? '' };
     }))).then(() => undefined);
     if (wrote && fp !== null) {
-      const name = verdictRef.current.find(x => x.fingerprint === fp && x.procKey === covered[0])?.snapshot.name ?? covered[0]!;
+      const name = verdictState.current?.latest.find(x => x.fingerprint === fp && x.procKey === covered[0])?.snapshot.name ?? covered[0]!;
       setLastVerdict({ procKey: covered[0]!, fingerprint: fp, from, to, name, restore });
     }
     return done;
