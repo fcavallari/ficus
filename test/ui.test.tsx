@@ -844,7 +844,7 @@ test('reopening a session with queued verdicts keeps the newest edit in the stor
   const id = firstProc();
   const fp = ctx.active!;
   let first!: Promise<void>;
-  let note!: Promise<void>;
+  let note!: Promise<boolean>;
   act(() => {
     first = ctx.setVerdict(id, 'confirmed');
     note = ctx.setNote(id, 'reviewed the command line', fp);
@@ -926,6 +926,7 @@ interface Mocks { setVerdict: ReturnType<typeof vi.fn>; setNote: ReturnType<type
 /** TriageView on a loaded capture with a real `selected` state; verdict writes are mocks that update the shown verdicts. */
 function renderTriage(cap: LoadedCapture, opts: { routineKeys?: Set<string> } = {}): Mocks {
   const mocks: Mocks = { setVerdict: vi.fn(), setNote: vi.fn(), addRoutine: vi.fn().mockResolvedValue(true), removeRoutine: vi.fn(), showInTree: vi.fn() };
+  const registerNoteFlush = () => () => {};
   const routineKeys = opts.routineKeys ?? new Set<string>();
   function Harness() {
     const [selected, setSelected] = useState<string | null>(null);
@@ -939,14 +940,14 @@ function renderTriage(cap: LoadedCapture, opts: { routineKeys?: Set<string> } = 
     });
     mocks.setNote.mockImplementation((id: string, note: string) => {
       setVerdicts(m => new Map(m).set(id, { ...seedVerdict('s', cap.fingerprint, id, m.get(id)?.status ?? 'unreviewed', note) }));
-      return Promise.resolve();
+      return Promise.resolve(true);
     });
     // The real toggle reads the status when it runs; here the harness's current verdicts stand in for that.
     const toggleVerdict = (id: string, pressed: 'confirmed' | 'benign') =>
       (mocks.setVerdict as (...a: unknown[]) => unknown)(id, toggleStatus(verdicts.get(id)?.status ?? 'unreviewed', pressed), undefined);
     const value = { capture: cap, active: cap.fingerprint, captures: new Map([[cap.fingerprint, cap]]), triage, verdicts,
       // What the report button on the overview reads.
-      session: { id: 's', name: 'lab', created: 't', updated: 't' }, capRecs: [], allVerdicts: [],
+      session: { id: 's', name: 'lab', created: 't', updated: 't' }, capRecs: [], allVerdicts: [], registerNoteFlush,
       exportOpts: { includeEnv: false, redactArgs: false }, setExportOpts: vi.fn(),
       routineKeys, selected, selectedItem, toggleVerdict,
       selectProc: (id: string | null) => { setSelected(id); setSelectedItem(null); },
@@ -1301,6 +1302,115 @@ async function scriptedStore(script: ('ok' | 'fail' | 'hang')[]): Promise<{ stor
   return { store, real, release };
 }
 
+test.each([
+  ['Save session', 'fail'],
+  ['Save session', 'hang'],
+  ['Report for security', 'fail'],
+  ['Report for security', 'hang'],
+] as const)('%s produces no download when a pending verdict write ends in %s', async (button, outcome) => {
+  const { store, release } = await scriptedStore([outcome]);
+  await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    let write!: Promise<void>;
+    act(() => { write = ctx.setVerdict(firstProc(), 'confirmed', 'pending note'); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: button }));
+      release();
+      if (outcome === 'hang') await vi.advanceTimersByTimeAsync(10_001);
+      await write;
+    });
+    expect(screen.getByText(/Export blocked.*unsaved/i)).toBeInTheDocument();
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
+});
+
+test.each([
+  ['Save session', 1],
+  ['Report for security', 2],
+] as const)('%s waits for a pending verdict and includes its note', async (button, files) => {
+  const { store, release } = await heldStore();
+  await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  let write!: Promise<void>;
+  act(() => { write = ctx.setVerdict(firstProc(), 'confirmed', 'reviewed while saving'); });
+  await user.click(screen.getByRole('button', { name: button }));
+  expect(URL.createObjectURL).not.toHaveBeenCalled();
+  await act(async () => { release(); await write; });
+  await waitFor(() => { expect(URL.createObjectURL).toHaveBeenCalledTimes(files); });
+  const blobs = vi.mocked(URL.createObjectURL).mock.calls.map(([blob]) => blob as Blob);
+  for (const blob of blobs) expect(await readBlob(blob)).toContain('reviewed while saving');
+});
+
+test('a successful verdict change does not clear an unsaved note on the same process', async () => {
+  const { store, release } = await scriptedStore(['fail', 'ok']);
+  await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  const fp = ctx.active!;
+  release();
+  await act(async () => { expect(await ctx.setNote(id, 'unsaved note', fp)).toBe(false); });
+  await act(async () => { await ctx.setVerdict(id, 'confirmed'); });
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+  await user.click(screen.getByRole('button', { name: 'Save session' }));
+  expect(await screen.findByText(/Export blocked.*unsaved/i)).toBeInTheDocument();
+  expect(URL.createObjectURL).not.toHaveBeenCalled();
+
+  await act(async () => { expect(await ctx.setNote(id, 'unsaved note', fp)).toBe(true); });
+  await user.click(screen.getByRole('button', { name: 'Save session' }));
+  await waitFor(() => { expect(URL.createObjectURL).toHaveBeenCalledOnce(); });
+  expect(await readBlob(vi.mocked(URL.createObjectURL).mock.calls[0]![0] as Blob)).toContain('unsaved note');
+});
+
+test('export flushes a note still waiting for its debounce', async () => {
+  await openWith(await openStore());
+  await drop('synthetic-lab.jsonl');
+  act(() => { ctx.selectProc(firstProc()); });
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  act(() => {
+    fireEvent.change(screen.getByLabelText('Note'), { target: { value: 'still typing when export clicked' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Report for security' }));
+  });
+  await waitFor(() => { expect(URL.createObjectURL).toHaveBeenCalledTimes(2); });
+  for (const [blob] of vi.mocked(URL.createObjectURL).mock.calls) {
+    expect(await readBlob(blob as Blob)).toContain('still typing when export clicked');
+  }
+});
+
+test('Save session and Report for security wait for a pending routine mark', async () => {
+  const store = await openStore();
+  const add = store.addRoutine;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  vi.spyOn(store, 'addRoutine').mockImplementationOnce(async (mark, signal) => {
+    await gate;
+    return add(mark, signal);
+  });
+  await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const cap = ctx.capture!;
+  const q = cap.analysis.queue.find(row => row.procId !== null && keepReason(row) === null)!;
+  const image = latestImage(cap.model.processes.get(q.procId!)!)!;
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+  let marking!: Promise<boolean>;
+  act(() => { marking = ctx.addRoutine(image); });
+  await user.click(screen.getByRole('button', { name: 'Save session' }));
+  await user.click(screen.getByRole('button', { name: 'Report for security' }));
+  expect(URL.createObjectURL).not.toHaveBeenCalled();
+  await act(async () => { release(); expect(await marking).toBe(true); });
+
+  await waitFor(() => { expect(URL.createObjectURL).toHaveBeenCalledTimes(3); });
+  const blobs = vi.mocked(URL.createObjectURL).mock.calls.map(([blob]) => blob as Blob);
+  const json = await Promise.all(blobs.filter(blob => blob.type === 'application/json').map(async blob => JSON.parse(await readBlob(blob))));
+  expect(json.find(file => file.format === 'ficus-session')?.routine).toEqual([expect.objectContaining({ programKey: programKey(image) })]);
+  expect(json.find(file => file.format === 'ficus-report')?.captures[0].rows.find((row: { key: string }) => row.key === q.key)?.hiddenAsRoutine).toBe(true);
+});
+
 test('write A fails then write B fails: nothing unsaved stays on screen, and the next press starts from the stored state', async () => {
   const { store, real, release } = await scriptedStore(['fail', 'fail', 'ok']);
   const sid = await openWith(store);
@@ -1319,7 +1429,7 @@ test('write A fails then write B fails: nothing unsaved stays on screen, and the
   expect(await real.listVerdicts(sid)).toMatchObject([{ status: 'confirmed' }]);
 }, 60_000);
 
-test('write A fails then write B succeeds: B, built on A, is what is stored and shown', async () => {
+test('a note queued behind a failed verdict saves the note with the last committed status', async () => {
   const { store, real, release } = await scriptedStore(['fail', 'ok']);
   const sid = await openWith(store);
   await drop('synthetic-lab.jsonl');
@@ -1330,8 +1440,9 @@ test('write A fails then write B succeeds: B, built on A, is what is stored and 
     release();
     await Promise.all([a, b]);
   });
-  expect(await real.listVerdicts(sid)).toMatchObject([{ status: 'confirmed', note: 'n' }]);
-  expect(ctx.verdicts.get(id)).toMatchObject({ status: 'confirmed', note: 'n' });
+  expect(await real.listVerdicts(sid)).toMatchObject([{ status: 'unreviewed', note: 'n' }]);
+  expect(ctx.verdicts.get(id)).toMatchObject({ status: 'unreviewed', note: 'n' });
+  await expect(ctx.prepareExport(sid)(async () => undefined)).rejects.toThrow(/unsaved edits/);
 }, 60_000);
 
 test('write A succeeds then write B fails: the screen goes back to A, which is what the store holds', async () => {

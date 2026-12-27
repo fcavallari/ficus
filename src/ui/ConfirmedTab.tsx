@@ -55,18 +55,20 @@ export function useSaveSession(): SaveSession {
   const save = async () => {
     setError(null); setDone(null);
     const name = saveFileName(session);
+    const read = c.prepareExport(session.id);
+    const snapshot = () => read(() => exportSession(c.store, session.id, c.exportOpts, c.captures));
     try {
       if (folderSupported()) {
         // Permission first: the browser only asks while it is handling the click.
         let dir = c.saveFolder && await permitted(c.saveFolder, 'readwrite', true) ? c.saveFolder : null;
         dir ??= await c.chooseSaveFolder();
         if (!dir) return;   // picker closed: nothing saved, nothing to report
-        const data = await exportSession(c.store, session.id, c.exportOpts, c.captures);
+        const data = await snapshot();
         await writeFile(dir, name, JSON.stringify(data, null, 2));
         setDone(`Saved ${name} in “${dir.name}”.`);
         return;
       }
-      const data = await exportSession(c.store, session.id, c.exportOpts, c.captures);
+      const data = await snapshot();
       downloadText(name, JSON.stringify(data, null, 2), 'application/json');
     } catch (e) { fail(e); }
   };

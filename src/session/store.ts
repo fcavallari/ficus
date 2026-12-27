@@ -22,12 +22,14 @@ export interface Store {
   /** Same (session, fingerprint) → 'updated': size and counts are refreshed, `added` is kept. */
   upsertCapture(rec: CaptureRec): Promise<'added' | 'updated'>;
   listCaptures(sessionId: string): Promise<CaptureRec[]>;
-  setVerdict(v: Verdict): Promise<void>;
+  setVerdict(v: Verdict, signal?: AbortSignal): Promise<void>;
+  /** Commits one session's verdicts and updated time together. */
+  setVerdicts(verdicts: readonly Verdict[], signal?: AbortSignal): Promise<void>;
   listVerdicts(sessionId: string, fingerprint?: string): Promise<Verdict[]>;
   /** Writes the mark and bumps its session's updated time in one transaction. */
-  addRoutine(r: RoutineRec): Promise<void>;
+  addRoutine(r: RoutineRec, signal?: AbortSignal): Promise<void>;
   /** Removes the mark and bumps its session's updated time in one transaction if the mark exists. */
-  removeRoutine(sessionId: string, programKey: string): Promise<void>;
+  removeRoutine(sessionId: string, programKey: string, signal?: AbortSignal): Promise<void>;
   listRoutine(sessionId: string): Promise<RoutineRec[]>;
   /** Creates a session named `name` and stores all rows under it in ONE transaction: all or nothing. */
   importAll(name: string, captures: CaptureRec[], verdicts: Verdict[], routine: RoutineRec[]): Promise<Session>;
@@ -60,6 +62,10 @@ function newId(): string {
 
 const now = (): string => new Date().toISOString();
 
+const abortTransaction = (tx: { abort(): void }): void => {
+  try { tx.abort(); } catch { /* the transaction already ended */ }
+};
+
 /** `name` exists for test isolation; the app uses the default. */
 export async function openStore(name: string = DB_NAME): Promise<Store> {
   let db: IDBPDatabase<Schema>;
@@ -90,8 +96,12 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
     return db;
   };
 
-  const changeRoutine = async (sessionId: string, programKey: string, mark?: RoutineRec): Promise<void> => {
-    const tx = (await conn()).transaction(['sessions', 'routine'], 'readwrite');
+  const changeRoutine = async (sessionId: string, programKey: string, mark: RoutineRec | null, signal?: AbortSignal): Promise<void> => {
+    const db = await conn();
+    signal?.throwIfAborted();
+    const tx = db.transaction(['sessions', 'routine'], 'readwrite');
+    const abort = () => abortTransaction(tx);
+    signal?.addEventListener('abort', abort, { once: true });
     const sessions = tx.objectStore('sessions');
     const routine = tx.objectStore('routine');
     const key: [string, string] = [sessionId, programKey];
@@ -109,9 +119,40 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
     try {
       await Promise.all([tx.done, change()]);
     } catch (e) {
-      try { tx.abort(); } catch { /* the transaction already ended */ }
+      abort();
       await tx.done.catch(() => { /* report the original write error */ });
       throw e;
+    } finally {
+      signal?.removeEventListener('abort', abort);
+    }
+  };
+
+  const setVerdicts = async (verdicts: readonly Verdict[], signal?: AbortSignal): Promise<void> => {
+    const first = verdicts[0];
+    if (!first) return;
+    if (verdicts.some(v => v.sessionId !== first.sessionId)) throw new Error('verdicts must belong to the same session');
+    const db = await conn();
+    signal?.throwIfAborted();
+    const tx = db.transaction(['sessions', 'verdicts'], 'readwrite');
+    const abort = () => abortTransaction(tx);
+    signal?.addEventListener('abort', abort, { once: true });
+    const sessions = tx.objectStore('sessions');
+    const rows = tx.objectStore('verdicts');
+    const pending: Promise<unknown>[] = [tx.done];
+    // An abort can reject the transaction while the session read is still pending.
+    void tx.done.catch(() => {});
+    try {
+      const session = await sessions.get(first.sessionId);
+      if (!session) throw new Error(`no such session: ${first.sessionId}`);
+      for (const verdict of verdicts) pending.push(rows.put(verdict));
+      pending.push(sessions.put({ ...session, updated: now() }));
+      await Promise.all(pending);
+    } catch (e) {
+      abort();
+      await Promise.allSettled(pending);
+      throw e;
+    } finally {
+      signal?.removeEventListener('abort', abort);
     }
   };
 
@@ -156,13 +197,12 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
       return prev ? 'updated' : 'added';
     },
     listCaptures: async sessionId => (await conn()).getAll('captures', prefixRange(sessionId)),
-    async setVerdict(v) {
-      await (await conn()).put('verdicts', v);
-    },
+    setVerdict: (v, signal) => setVerdicts([v], signal),
+    setVerdicts,
     listVerdicts: async (sessionId, fingerprint) =>
       (await conn()).getAll('verdicts', fingerprint === undefined ? prefixRange(sessionId) : prefixRange(sessionId, fingerprint)),
-    addRoutine: r => changeRoutine(r.sessionId, r.programKey, r),
-    removeRoutine: (sessionId, programKey) => changeRoutine(sessionId, programKey),
+    addRoutine: (r, signal) => changeRoutine(r.sessionId, r.programKey, r, signal),
+    removeRoutine: (sessionId, programKey, signal) => changeRoutine(sessionId, programKey, null, signal),
     listRoutine: async sessionId => (await conn()).getAll('routine', prefixRange(sessionId)),
     async importAll(sessionName, captures, verdicts, routine) {
       const t = now();

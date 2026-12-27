@@ -319,10 +319,11 @@ const NOTE_DEBOUNCE_MS = 500;
 function Note({ vkey, fingerprint, saved, noteRef }: {
   vkey: string; fingerprint: string; saved: string; noteRef: RefObject<HTMLTextAreaElement | null>;
 }) {
-  const { setNote } = useSession();
+  const { registerNoteFlush, setNote } = useSession();
   const [text, setText] = useState(saved);
   const textRef = useRef(saved);
   const savedRef = useRef(saved);
+  const pending = useRef<{ text: string } | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   // The latest saver, read when a save fires. The note never carries a status: setNote keeps whatever verdict is current
   // when the write runs (a click on Confirm may have come after the first keystroke, and its write may still be open).
@@ -334,16 +335,23 @@ function Note({ vkey, fingerprint, saved, noteRef }: {
   const flush = useRef(() => {
     clearTimeout(timer.current);
     timer.current = undefined;
-    if (textRef.current === savedRef.current) return;
-    savedRef.current = textRef.current;
-    void live.current.setNote(vkey, textRef.current, fingerprint);
+    const text = textRef.current;
+    if (text === (pending.current?.text ?? savedRef.current)) return;
+    const request = { text };
+    pending.current = request;
+    void live.current.setNote(vkey, text, fingerprint).then(committed => {
+      if (pending.current !== request) return;
+      pending.current = null;
+      if (committed) savedRef.current = text;
+    });
   });
 
   useEffect(() => {
     const f = flush.current;
+    const unregister = registerNoteFlush(f);
     window.addEventListener('pagehide', f);
-    return () => { window.removeEventListener('pagehide', f); f(); };
-  }, []);
+    return () => { unregister(); window.removeEventListener('pagehide', f); f(); };
+  }, [registerNoteFlush]);
 
   return (
     <label className="note-label">Note

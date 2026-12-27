@@ -40,7 +40,8 @@ async function open(): Promise<Store> {
 const status = (id: string) => ctx.verdicts.get(id)?.status ?? 'unreviewed';
 
 test('toggling a grouped row sets every member, and undo gives each member its own previous status back', async () => {
-  await open();
+  const store = await open();
+  const batch = vi.spyOn(store, 'setVerdicts');
   const row = ctx.capture!.analysis.queue.find(q => q.members.length === 3)!;
   expect(row.members).toEqual(['200:1', '201:1', '202:1']);
   await act(async () => { await ctx.setVerdict('201:1', 'benign'); });   // an earlier verdict on one member only
@@ -48,10 +49,13 @@ test('toggling a grouped row sets every member, and undo gives each member its o
 
   await act(async () => { await ctx.toggleVerdict('200:1', 'confirmed'); });
   expect(row.members.map(status)).toEqual(['confirmed', 'confirmed', 'confirmed']);
+  expect(batch).toHaveBeenCalledOnce();
+  expect(batch.mock.calls[0]![0].map(v => v.procKey)).toEqual(row.members);
   expect(status('300:1')).toBe('unreviewed');   // a different row is untouched
 
   await act(async () => { await ctx.undoLastVerdict(); });
   expect(row.members.map(status)).toEqual(['unreviewed', 'benign', 'unreviewed']);
+  expect(batch).toHaveBeenCalledTimes(2);
 });
 
 test('pressing the verdict on any member acts on the whole group', async () => {
@@ -77,4 +81,28 @@ test('a row of one process behaves as before', async () => {
   expect(['200:1', '201:1', '202:1', '300:1'].map(status)).toEqual(['unreviewed', 'unreviewed', 'unreviewed', 'confirmed']);
   await act(async () => { await ctx.undoLastVerdict(); });
   expect(status('300:1')).toBe('unreviewed');
+});
+
+test('a note queued behind a failed group verdict does not apply it to one member', async () => {
+  const store = await open();
+  vi.spyOn(store, 'setVerdicts').mockRejectedValueOnce(new Error('batch failed'));
+  await act(async () => {
+    const group = ctx.toggleVerdict('200:1', 'confirmed');
+    const note = ctx.setNote('201:1', 'member note', ctx.active!);
+    await Promise.all([group, note]);
+  });
+  expect(await store.listVerdicts(ctx.session!.id)).toMatchObject([{ procKey: '201:1', status: 'unreviewed', note: 'member note' }]);
+  expect(['200:1', '201:1', '202:1'].map(status)).toEqual(['unreviewed', 'unreviewed', 'unreviewed']);
+});
+
+test('a failed grouped undo can be retried with the original per-member statuses', async () => {
+  const store = await open();
+  await act(async () => { await ctx.setVerdict('201:1', 'benign'); });
+  await act(async () => { await ctx.toggleVerdict('200:1', 'confirmed'); });
+  vi.spyOn(store, 'setVerdicts').mockRejectedValueOnce(new Error('batch failed'));
+  await act(async () => { await ctx.undoLastVerdict(); });
+  expect(['200:1', '201:1', '202:1'].map(status)).toEqual(['confirmed', 'confirmed', 'confirmed']);
+  expect(ctx.lastVerdict).not.toBeNull();
+  await act(async () => { await ctx.undoLastVerdict(); });
+  expect(['200:1', '201:1', '202:1'].map(status)).toEqual(['unreviewed', 'benign', 'unreviewed']);
 });
