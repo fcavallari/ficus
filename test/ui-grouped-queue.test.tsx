@@ -13,6 +13,7 @@ import { ConfirmedTab } from '../src/ui/ConfirmedTab';
 import { TriageView } from '../src/ui/TriageView';
 import { openStore } from '../src/session/store';
 import { children, world } from './group-fixture';
+import { apple } from './synth';
 
 // The queue shows a grouped row once, with its count; any member selects it; the detail pane lists the members.
 vi.mock('../src/ingest/run', () => ({ runLoad: vi.fn() }));
@@ -48,6 +49,23 @@ test('a group is one row with its count, and a row of one process has none', asy
   expect(rows).toHaveLength(2);
   expect(rows.filter(r => r.textContent?.includes('×3'))).toHaveLength(1);
   expect(rows.filter(r => r.textContent?.includes('×'))).toHaveLength(1);
+});
+
+test('search finds one group row for an earlier exec path on a non-representative member', async () => {
+  const path = '/bin/only-on-secondary-member';
+  const members = children(2);
+  const secondary = members[1]!;
+  secondary.images[0]!.seq++;
+  secondary.images.unshift(apple(path, [path], { seq: secondary.firstSeq }));
+  await open(world([...members, ...children(1, ['--other'], 300)]));
+
+  expect(options().filter(row => row.textContent?.includes('×2'))).toHaveLength(1);
+  fireEvent.change(screen.getByRole('searchbox', { name: 'Search flagged processes' }), { target: { value: path } });
+  const rows = screen.queryAllByRole('option');
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toHaveTextContent('×2');
+  fireEvent.click(rows[0]!);
+  expect(ctx.selected).toBe('200:1');
 });
 
 test('a capture with no repeats shows no count', async () => {

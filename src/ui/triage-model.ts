@@ -115,12 +115,14 @@ export function itemArgs(cap: LoadedCapture, q: QueueItem): string {
   return item?.executablePath ?? item?.appPath ?? '';
 }
 
-/** Lower-cased text the search box matches against: name, paths, args, signing and team IDs. */
+/** Search text from every member's images, or from a standalone launch item. */
 export function haystack(cap: LoadedCapture, q: QueueItem): string {
   const parts: (string | null)[] = [itemName(cap, q)];
   if (q.procId !== null) {
-    const p = cap.model.processes.get(q.procId);
-    for (const i of p?.images ?? []) parts.push(i.path, i.signingId, i.teamId, i.script, ...(i.args ?? []));
+    for (const id of q.members) {
+      const p = cap.model.processes.get(id);
+      for (const i of p?.images ?? []) parts.push(i.path, i.signingId, i.teamId, i.script, ...(i.args ?? []));
+    }
   } else {
     const item = persistenceItem(cap.model, q.persistenceId);
     parts.push(item?.plistPath ?? null, item?.executablePath ?? null, item?.appPath ?? null);
