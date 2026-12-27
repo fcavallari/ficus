@@ -8,7 +8,6 @@ import { queueItemFor } from '../rules/group';
 import { MITRE_NAMES } from '../rules/mitre';
 import type { Severity } from '../rules/rules';
 import { NO_IDENTITY, programKey } from '../session/routine';
-import type { Status } from '../session/store';
 import { LaunchItem } from './LaunchItem';
 import { defaultAnchor } from './nearby';
 import { NearbyPanel } from './NearbyPanel';
@@ -17,7 +16,8 @@ import { useSession } from './session-context';
 import { plural, ProcLink, Sev, TimelineRow } from './shared';
 import { processTimeline, recordedCounts, recordedSpan, type TimelineEvent, type TimelineKind } from './timeline';
 import {
-  coverage, fmtArgs, fmtClock, fmtTime, overview, SEVERITY_LABEL, TRIAGE_KEYS, VERDICT_LABEL, verdictKey,
+  coverage, fmtArgs, fmtClock, fmtTime, overview, queueVerdictStatus, SEVERITY_LABEL, TRIAGE_KEYS, VERDICT_LABEL,
+  VERDICT_STATUSES, type GroupVerdictStatus,
 } from './triage-model';
 import { ReportOffer } from './ReportButton';
 
@@ -367,18 +367,19 @@ function Note({ vkey, fingerprint, saved, noteRef }: {
   );
 }
 
-function Actions({ vkey, p, noteRef }: { vkey: string; p: Process | null; noteRef: RefObject<HTMLTextAreaElement | null> }) {
+function Actions({ vkey, p, status, statusLabel = 'Verdict', noteRef }: {
+  vkey: string; p: Process | null; status: GroupVerdictStatus; statusLabel?: string; noteRef: RefObject<HTMLTextAreaElement | null>;
+}) {
   const c = useSession();
   const fingerprint = c.active ?? '';
   const verdict = c.verdicts.get(vkey);
-  const status: Status = verdict?.status ?? 'unreviewed';
   const img = p ? latestImage(p) : undefined;
   const pkey = img ? programKey(img) : null;
   const noIdentity = pkey === null || pkey === NO_IDENTITY;
   const keptWhy = pkey !== null && c.routineKeys.has(pkey) ? c.triage?.kept.get(`p:${vkey}`) : undefined;
   return (
     <Section id="d-actions" title="Actions">
-      <p className="small status-line"><span className="muted">Verdict: </span><strong className={`st-${status}`}>{VERDICT_LABEL[status]}</strong></p>
+      <p className="small status-line"><span className="muted">{statusLabel}: </span><strong className={`st-${status}`}>{VERDICT_LABEL[status]}</strong></p>
       <div className="row">
         <button className="primary" aria-pressed={status === 'confirmed'} onClick={() => { void c.toggleVerdict(vkey, 'confirmed'); }}>Mark suspicious <kbd>c</kbd></button>
         <button aria-pressed={status === 'benign'} onClick={() => { void c.toggleVerdict(vkey, 'benign'); }}>Mark benign <kbd>b</kbd></button>
@@ -391,7 +392,7 @@ function Actions({ vkey, p, noteRef }: { vkey: string; p: Process | null; noteRe
       {p && <p className="muted small">“Treat as routine” hides every run of this program, in every capture of this session, except rows with a high or persistence finding.</p>}
       {keptWhy && <p className="small warn">This program is marked routine, but this row stays visible: {keptWhy}.</p>}
       <Note key={`${fingerprint}:${vkey}`} vkey={vkey} fingerprint={fingerprint} saved={verdict?.note ?? ''} noteRef={noteRef} />
-      <p className="muted small">Press <kbd>n</kbd> to jump to the note. Pressing the verdict it already has takes it back to unreviewed; <kbd>u</kbd> undoes the last verdict you set.</p>
+      <p className="muted small">Press <kbd>n</kbd> to jump to the note. Press the same verdict again to clear it once every member of the row has it. Press <kbd>u</kbd> to undo the last verdict you set.</p>
     </Section>
   );
 }
@@ -415,7 +416,7 @@ function PersistenceDetail({ cap, q, onSelect, noteRef }: {
       <Section id="d-details" title="Details">
         {item ? <LaunchItem cap={cap} item={item} current={null} onSelect={onSelect} /> : <p className="muted">Launch item details are not available.</p>}
       </Section>
-      <Actions vkey={q.key} p={null} noteRef={noteRef} />
+      <Actions vkey={q.key} p={null} status={status} noteRef={noteRef} />
     </>
   );
 }
@@ -452,7 +453,6 @@ function SeverityBar({ counts }: { counts: (readonly [Severity, number])[] }) {
 }
 
 const SEVERITIES: Severity[] = ['high', 'med', 'low'];
-const VERDICTS: Status[] = ['unreviewed', 'confirmed', 'benign'];
 
 /** A count with a bar as wide as its share of `of`; the button narrows the queue to it. */
 function DistRow({ label, n, of, cls, title, onPick }: { label: ReactNode; n: number; of: number; cls: string; title: string; onPick(): void }) {
@@ -500,7 +500,7 @@ function NothingSelected() {
           <section aria-labelledby="ov-verdict">
             <h3 id="ov-verdict">Verdict <span className="muted small">what you decided</span></h3>
             <ul className="dist">
-              {VERDICTS.map(v => (
+              {VERDICT_STATUSES.map(v => (
                 <DistRow key={v} label={<><span className={`status st-${v}`} aria-hidden="true">{STATUS_ICON[v]}</span> {VERDICT_LABEL[v]}</>}
                   n={o.byVerdict[v]} of={queue.length} cls={`vseg ${v}`}
                   title={`Show only ${VERDICT_LABEL[v].toLowerCase()} rows`} onPick={() => { set({ status: v }); }} />
@@ -590,7 +590,8 @@ function ProcessDetail({ cap, p, onSelectProc, noteRef }: {
   const execArgs = [...p.images].reverse().find(i => i.args !== null)?.args ?? null;
   const commandLine = execArgs && execArgs.length > 0 ? fmtArgs(execArgs) : null;
   const observed = recordedSpan(own);
-  const status = verdicts.get(p.id)?.status ?? 'unreviewed';
+  const status = item ? queueVerdictStatus(item, verdicts) : verdicts.get(p.id)?.status ?? 'unreviewed';
+  const statusLabel = item && item.members.length > 1 ? 'Group verdict' : 'Verdict';
   return (
     <>
       <header className="dhead">
@@ -613,7 +614,7 @@ function ProcessDetail({ cap, p, onSelectProc, noteRef }: {
           {item
             ? <span className="assess-chip">Severity <Sev s={item.severity} full /></span>
             : <span className="assess-chip muted">Not in the queue</span>}
-          <span className="assess-chip">Verdict <strong className={`st-${status}`}>{VERDICT_LABEL[status]}</strong></span>
+          <span className="assess-chip">{statusLabel} <strong className={`st-${status}`}>{VERDICT_LABEL[status]}</strong></span>
         </div>
         <Jumps />
       </header>
@@ -624,7 +625,7 @@ function ProcessDetail({ cap, p, onSelectProc, noteRef }: {
       <Details cap={cap} p={p} own={own} onSelect={onSelectProc} />
       <DidWhat cap={cap} p={p} own={own} onSelect={onSelectProc} />
       <ContextOnly findings={cap.analysis.contextOnly.get(p.id) ?? []} />
-      <Actions vkey={p.id} p={p} noteRef={noteRef} />
+      <Actions vkey={p.id} p={p} status={status} statusLabel={statusLabel} noteRef={noteRef} />
     </>
   );
 }

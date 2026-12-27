@@ -1,8 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useVirtualRows } from './virtual';
 import type { QueueItem } from '../rules/engine';
-import type { Status } from '../session/store';
-import { SEVERITY_LABEL, VERDICT_LABEL } from './triage-model';
+import { SEVERITY_LABEL, VERDICT_LABEL, type GroupVerdictStatus } from './triage-model';
 
 export interface QueueRow {
   item: QueueItem;
@@ -10,7 +9,7 @@ export interface QueueRow {
   args: string;
   /** Shown at the end of the row; null for a launch item no process owns, or a process known only by pid. */
   pid: number | null;
-  status: Status;
+  status: GroupVerdictStatus;
   /** Hidden by a routine mark; only listed (greyed) when the user asks to see them. */
   routine: boolean;
   /** The program is marked routine but the row stays visible: why (a high or persistence finding). */
@@ -18,7 +17,7 @@ export interface QueueRow {
 }
 
 const ROW_H = 32;
-export const STATUS_ICON: Record<Status, string> = { unreviewed: '○', confirmed: '●', benign: '–' };
+export const STATUS_ICON: Record<GroupVerdictStatus, string> = { unreviewed: '○', confirmed: '●', benign: '–', mixed: '◐' };
 /** The DOM id of a queue row, for the listbox's aria-activedescendant. */
 export const optionId = (key: string): string => `qopt-${key}`;
 

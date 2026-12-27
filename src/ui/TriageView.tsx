@@ -6,10 +6,10 @@ import { DetailPane } from './DetailPane';
 import { QueueList, type QueueRow } from './QueueList';
 import { useSession } from './session-context';
 import {
-  haystack, itemArgs, itemName, SEVERITY_LABEL, triageAction, VERDICT_LABEL, verdictKey, type TriageFilters,
+  haystack, itemArgs, itemName, queueVerdictStatus, SEVERITY_LABEL, triageAction, VERDICT_LABEL, VERDICT_STATUSES, verdictKey, type TriageFilters,
 } from './triage-model';
 
-const STATUS_FILTERS: TriageFilters['status'][] = ['all', 'unreviewed', 'confirmed', 'benign'];
+const STATUS_FILTERS: TriageFilters['status'][] = ['all', ...VERDICT_STATUSES];
 const SEVERITIES: Severity[] = ['high', 'med', 'low'];
 
 /** True when the queue row is `key`'s own row, or the group it was folded into. */
@@ -74,7 +74,7 @@ export function TriageView() {
     for (const item of base) {
       if (!sev.has(item.severity)) continue;
       if (chainOnly && !item.inFlaggedChain) continue;
-      const st = verdicts.get(verdictKey(item))?.status ?? 'unreviewed';
+      const st = queueVerdictStatus(item, verdicts);
       if (status !== 'all' && st !== status) continue;
       if (needle && !(haystacks.get(item.key) ?? '').includes(needle)) continue;
       const p = item.procId !== null ? capture.model.processes.get(item.procId) : undefined;

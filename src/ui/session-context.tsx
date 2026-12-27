@@ -14,14 +14,14 @@ import { evictLru, MAX_LOADED_BYTES, touch } from '../session/lru';
 import { applyRoutine, isRiskyRoutine, NO_IDENTITY, programKey, routineImpact, type RoutineResult } from '../session/routine';
 import type { CaptureRec, RoutineRec, Session, Status, Store, Verdict } from '../session/store';
 import { fetchDevFixture } from './dev';
-import { DEFAULT_FILTERS, toggleStatus, type TriageFilters } from './triage-model';
+import { DEFAULT_FILTERS, groupVerdictStatus, toggleStatus, type GroupVerdictStatus, type TriageFilters } from './triage-model';
 
 export type View = 'triage' | 'tree' | 'timeline' | 'confirmed';
 export interface Progress { fileName: string; bytes: number; total: number }
 type CaptureSource = () => Promise<Sourced[]>;
 /** The last verdict pressed (button or key), so it can be taken back: on which capture, from what, to what. */
 export interface LastVerdict {
-  procKey: string; fingerprint: string; from: Status; to: Status; name: string;
+  procKey: string; fingerprint: string; from: GroupVerdictStatus; to: Status; name: string;
   /** Every process the verdict was written to, with the status each had before; more than one for a grouped row. */
   restore: { procKey: string; status: Status }[];
 }
@@ -636,13 +636,13 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   }, [save]);
   const toggleVerdict = useCallback((procId: ProcId, pressed: 'confirmed' | 'benign', fingerprint?: string) => {
     const fp = fingerprint ?? latest.current.active;
-    // A grouped row applies the verdict to every member. Its representative determines the toggle.
+    // A grouped verdict applies to every member, clearing only when they all already have it.
     const cap = fp ? latest.current.captures.get(fp) : undefined;
     const row = cap ? queueItemFor(cap.analysis, procId) : undefined;
     const covered = row && row.members.length > 1 ? row.members : [procId];
     const statuses = new Map(verdictState.current?.latest.filter(v => v.fingerprint === fp).map(v => [v.procKey, v.status]));
     const restore = covered.map(id => ({ procKey: id, status: statuses.get(id) ?? 'unreviewed' as const }));
-    const from = restore[0]!.status;
+    const from = groupVerdictStatus(restore, member => member.status);
     const to = toggleStatus(from, pressed);
     const done = save(covered, fp ?? undefined, 'status', prev => ({ status: to, note: prev?.note ?? '' }));
     if (done && fp !== null) {

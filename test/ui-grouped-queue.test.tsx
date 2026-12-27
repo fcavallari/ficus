@@ -70,6 +70,32 @@ test('selecting any member selects the group row, and the detail pane lists the 
   expect(row).toHaveAttribute('aria-selected', 'true');
 });
 
+test('marking an unreviewed member suspicious applies to the whole group after a capture grows', async () => {
+  await open(world(children(1)));
+  act(() => { ctx.selectProc('200:1'); });
+  const pane = () => within(screen.getByRole('region', { name: 'Selected process' }));
+  const suspicious = () => pane().getByRole('button', { name: /Mark suspicious/ });
+  await act(async () => { fireEvent.click(suspicious()); });
+  await waitFor(() => { expect(ctx.verdicts.get('200:1')?.status).toBe('confirmed'); });
+
+  runLoadMock.mockResolvedValueOnce({ ...make(world(children(3))), size: 2 });
+  await act(async () => { await ctx.loadFiles([new File(['xx'], 'loop.jsonl')]); });
+  act(() => { ctx.selectProc('201:1'); });
+  expect(ctx.verdicts.get('201:1')).toBeUndefined();
+  expect(pane().getByText('Group verdict:', { exact: true }).parentElement).toHaveTextContent('Mixed');
+  expect(suspicious()).toHaveAttribute('aria-pressed', 'false');
+  expect(pane().getByRole('button', { name: /Mark benign/ })).toHaveAttribute('aria-pressed', 'false');
+  expect(options().find(o => o.textContent?.includes('×3'))).toHaveTextContent('Mixed');
+
+  await act(async () => { fireEvent.click(suspicious()); });
+  const statuses = () => ['200:1', '201:1', '202:1'].map(id => ctx.verdicts.get(id)?.status);
+  await waitFor(() => { expect(statuses()).toEqual(['confirmed', 'confirmed', 'confirmed']); });
+  expect(suspicious()).toHaveAttribute('aria-pressed', 'true');
+
+  await act(async () => { fireEvent.click(suspicious()); });
+  await waitFor(() => { expect(statuses()).toEqual(['unreviewed', 'unreviewed', 'unreviewed']); });
+});
+
 test('j and k move on from a member of a group', async () => {
   await open();
   act(() => { ctx.selectProc('201:1'); });

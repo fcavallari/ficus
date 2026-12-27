@@ -785,6 +785,7 @@ button.dist-row:hover { background: var(--raised); }
 .seg.high { background: var(--high-mark); } .seg.med { background: var(--med-mark); } .seg.low { background: var(--low-mark); }
 /* Verdicts are drawn in the product's own greens and greys, never in the severity hues. */
 .vseg.unreviewed { background: var(--control); } .vseg.confirmed { background: var(--danger); } .vseg.benign { background: var(--accent); }
+.vseg.mixed { background: var(--muted); }
 .top-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
 .top-list li { display: flex; align-items: center; gap: 10px; }
 .top-list .badge { width: 40px; }

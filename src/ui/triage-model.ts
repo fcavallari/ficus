@@ -7,8 +7,11 @@ import { queueItemFor } from '../rules/group';
 import { RULES, SEVERITY_RANK, type Severity } from '../rules/rules';
 import type { Status, Verdict } from '../session/store';
 
+export type GroupVerdictStatus = Status | 'mixed';
+export const VERDICT_STATUSES: readonly GroupVerdictStatus[] = ['unreviewed', 'confirmed', 'benign', 'mixed'];
+
 export interface TriageFilters {
-  status: 'all' | Status;
+  status: 'all' | GroupVerdictStatus;
   sev: Set<Severity>;
   search: string;
   showHidden: boolean;
@@ -19,6 +22,17 @@ export const DEFAULT_FILTERS: TriageFilters = { status: 'all', sev: new Set<Seve
 
 /** Verdicts are keyed by the process id; a persistence-only item has none, so it uses its queue key (`i:<id>`). */
 export const verdictKey = (q: QueueItem): string => q.procId ?? q.key;
+
+export function groupVerdictStatus<T>(members: readonly T[], statusOf: (member: T) => Status): GroupVerdictStatus {
+  if (members.length === 0) return 'unreviewed';
+  const first = statusOf(members[0]!);
+  return members.every(member => statusOf(member) === first) ? first : 'mixed';
+}
+
+export function queueVerdictStatus(q: QueueItem, verdicts: ReadonlyMap<string, Verdict>): GroupVerdictStatus {
+  if (q.members.length < 2) return verdicts.get(verdictKey(q))?.status ?? 'unreviewed';
+  return groupVerdictStatus(q.members, id => verdicts.get(id)?.status ?? 'unreviewed');
+}
 
 /**
  * Verdicts as the screen counts them. Verdicts are stored per process, but the processes of one grouped row are one
@@ -42,8 +56,8 @@ export function foldByRow(verdicts: Verdict[], captures: ReadonlyMap<string, Loa
   return out;
 }
 
-/** Pressing the verdict a queue item already has takes it back to unreviewed (the note is kept). */
-export const toggleStatus = (current: Status, pressed: 'confirmed' | 'benign'): Status => (current === pressed ? 'unreviewed' : pressed);
+/** Pressing the verdict every member already has takes the group back to unreviewed. */
+export const toggleStatus = (current: GroupVerdictStatus, pressed: 'confirmed' | 'benign'): Status => (current === pressed ? 'unreviewed' : pressed);
 
 /**
  * Two different questions, kept apart in every label. Severity is what the rules think of the evidence (set by the
@@ -51,7 +65,7 @@ export const toggleStatus = (current: Status, pressed: 'confirmed' | 'benign'): 
  * (`med`, `confirmed`), so saved sessions and exports read the same; only the words on screen are these.
  */
 export const SEVERITY_LABEL: Record<Severity, string> = { high: 'High', med: 'Medium', low: 'Low' };
-export const VERDICT_LABEL: Record<Status, string> = { unreviewed: 'Unreviewed', confirmed: 'Suspicious', benign: 'Benign' };
+export const VERDICT_LABEL: Record<GroupVerdictStatus, string> = { unreviewed: 'Unreviewed', confirmed: 'Suspicious', benign: 'Benign', mixed: 'Mixed' };
 
 /** The Triage shortcuts: the key handler and the legend in the empty detail pane both read this table. */
 export type TriageAction = 'next' | 'prev' | 'confirm' | 'benign' | 'note' | 'tree' | 'undo' | 'search';
@@ -156,7 +170,7 @@ export function captureInfo(stats: CaptureStats): { line: string | null; older: 
 export interface Overview {
   /** Every row of the queue the filters start from (routine-hidden rows left out), and how many of those are still open. */
   bySeverity: Record<Severity, { total: number; open: number }>;
-  byVerdict: Record<Status, number>;
+  byVerdict: Record<GroupVerdictStatus, number>;
   /** Programs with the most queued rows: name, rows, the highest severity among them. */
   top: { name: string; count: number; severity: Severity }[];
 }
@@ -165,10 +179,10 @@ const TOP_PROGRAMS = 5;
 
 export function overview(cap: LoadedCapture, queue: QueueItem[], verdicts: Map<string, Verdict>): Overview {
   const bySeverity: Overview['bySeverity'] = { high: { total: 0, open: 0 }, med: { total: 0, open: 0 }, low: { total: 0, open: 0 } };
-  const byVerdict: Overview['byVerdict'] = { unreviewed: 0, confirmed: 0, benign: 0 };
+  const byVerdict: Overview['byVerdict'] = { unreviewed: 0, confirmed: 0, benign: 0, mixed: 0 };
   const groups = new Map<string, { count: number; severity: Severity }>();
   for (const q of queue) {
-    const st = verdicts.get(verdictKey(q))?.status ?? 'unreviewed';
+    const st = queueVerdictStatus(q, verdicts);
     bySeverity[q.severity].total++;
     if (st === 'unreviewed') bySeverity[q.severity].open++;
     byVerdict[st]++;

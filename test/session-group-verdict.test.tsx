@@ -62,7 +62,7 @@ test('pressing the verdict on any member acts on the whole group', async () => {
   await open();
   await act(async () => { await ctx.toggleVerdict('202:1', 'benign'); });
   expect(['200:1', '201:1', '202:1'].map(status)).toEqual(['benign', 'benign', 'benign']);
-  await act(async () => { await ctx.toggleVerdict('202:1', 'benign'); });   // the representative says benign, so this takes it back
+  await act(async () => { await ctx.toggleVerdict('202:1', 'benign'); });   // all members are benign, so this takes them back
   expect(['200:1', '201:1', '202:1'].map(status)).toEqual(['unreviewed', 'unreviewed', 'unreviewed']);
 });
 
