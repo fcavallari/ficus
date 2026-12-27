@@ -394,6 +394,7 @@ function Actions({ vkey, p, status, statusLabel = 'Verdict', noteRef }: {
   vkey: string; p: Process | null; status: GroupVerdictStatus; statusLabel?: string; noteRef: RefObject<HTMLTextAreaElement | null>;
 }) {
   const c = useSession();
+  const showShortcuts = c.view === 'triage';
   const fingerprint = c.active ?? '';
   const verdict = c.verdicts.get(vkey);
   const img = p ? latestImage(p) : undefined;
@@ -404,18 +405,22 @@ function Actions({ vkey, p, status, statusLabel = 'Verdict', noteRef }: {
     <Section id="d-actions" title="Actions">
       <p className="small status-line"><span className="muted">{statusLabel}: </span><strong className={`st-${status}`}>{VERDICT_LABEL[status]}</strong></p>
       <div className="row">
-        <button className="primary" aria-pressed={status === 'confirmed'} onClick={() => { void c.toggleVerdict(vkey, 'confirmed'); }}>Mark suspicious <kbd>c</kbd></button>
-        <button aria-pressed={status === 'benign'} onClick={() => { void c.toggleVerdict(vkey, 'benign'); }}>Mark benign <kbd>b</kbd></button>
+        <button className="primary" aria-pressed={status === 'confirmed'} onClick={() => { void c.toggleVerdict(vkey, 'confirmed'); }}>Mark suspicious{showShortcuts && <> <kbd>c</kbd></>}</button>
+        <button aria-pressed={status === 'benign'} onClick={() => { void c.toggleVerdict(vkey, 'benign'); }}>Mark benign{showShortcuts && <> <kbd>b</kbd></>}</button>
         {p && (pkey !== null && c.routineKeys.has(pkey)
           ? <button onClick={() => { void c.removeRoutine(pkey); }}>Stop treating as routine</button>
           : <button disabled={noIdentity} title={noIdentity ? 'No signing ID, team ID or path: it cannot be told apart from other programs' : undefined}
               onClick={() => { if (img) void c.addRoutine(img); }}>Treat as routine</button>)}
-        {p && <button onClick={() => { c.showInTree(p.id, c.view === 'triage' ? vkey : undefined); }}>Show in tree <kbd>t</kbd></button>}
+        {p && <button onClick={() => { c.showInTree(p.id, showShortcuts ? vkey : undefined); }}>Show in tree{showShortcuts && <> <kbd>t</kbd></>}</button>}
       </div>
       {p && <p className="muted small">“Treat as routine” hides every run of this program, in every capture of this session, except rows with a high or persistence finding.</p>}
       {keptWhy && <p className="small warn">This program is marked routine, but this row stays visible: {keptWhy}.</p>}
       <Note key={`${fingerprint}:${vkey}`} vkey={vkey} fingerprint={fingerprint} saved={verdict?.note ?? ''} noteRef={noteRef} />
-      <p className="muted small">Press <kbd>n</kbd> to jump to the note. Press the same verdict again to clear it once every member of the row has it. Press <kbd>u</kbd> to undo the last verdict you set.</p>
+      <p className="muted small">
+        {showShortcuts && <>Press <kbd>n</kbd> to jump to the note. </>}
+        Press the same verdict again to clear it once every member of the row has it.
+        {showShortcuts && <> Press <kbd>u</kbd> to undo the last verdict you set.</>}
+      </p>
     </Section>
   );
 }

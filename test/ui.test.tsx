@@ -945,7 +945,7 @@ function renderTriage(cap: LoadedCapture, opts: { routineKeys?: Set<string> } = 
     // The real toggle reads the status when it runs; here the harness's current verdicts stand in for that.
     const toggleVerdict = (id: string, pressed: 'confirmed' | 'benign') =>
       (mocks.setVerdict as (...a: unknown[]) => unknown)(id, toggleStatus(verdicts.get(id)?.status ?? 'unreviewed', pressed), undefined);
-    const value = { capture: cap, active: cap.fingerprint, captures: new Map([[cap.fingerprint, cap]]), triage, verdicts,
+    const value = { view: 'triage', capture: cap, active: cap.fingerprint, captures: new Map([[cap.fingerprint, cap]]), triage, verdicts,
       // What the report button on the overview reads.
       session: { id: 's', name: 'lab', created: 't', updated: 't' }, capRecs: [], allVerdicts: [], registerNoteFlush,
       savedNoteAfterFailure: () => undefined,
@@ -2873,6 +2873,39 @@ test('header button works when the active capture is not loaded', async () => {
   expect(json.summary.capturesNotLoaded).toBe(1);
   expect(json.summary.rows).toBeGreaterThan(0);
   expect(await screen.findByText(/Left out, not loaded: gone\.jsonl\./)).toBeInTheDocument();
+});
+
+test('only Triage shows its shortcut hints in the selected process pane', async () => {
+  await openWith(await openStore());
+  await drop('synthetic-lab.jsonl');
+  act(() => { ctx.selectProc(firstProc()); });
+  const detail = () => screen.getByRole('region', { name: 'Selected process' });
+  const hints = () => Array.from(detail().querySelectorAll('kbd'), key => key.textContent);
+  expect(hints()).toEqual(['c', 'b', 't', 'n', 'u']);
+
+  for (const view of ['Tree', 'Timeline']) {
+    await user.click(screen.getByRole('tab', { name: view }));
+    expect(hints()).toEqual([]);
+    expect(within(detail()).getByRole('button', { name: 'Mark suspicious' })).toBeEnabled();
+    expect(within(detail()).getByRole('button', { name: 'Mark benign' })).toBeEnabled();
+    expect(within(detail()).getByRole('button', { name: 'Show in tree' })).toBeEnabled();
+    expect(within(detail()).getByRole('textbox', { name: 'Note' })).toBeEnabled();
+  }
+});
+
+test('the Timeline activity strip describes the shown lanes in both flagged and all-process scopes', async () => {
+  await openWith(await openStore());
+  await drop('synthetic-lab.jsonl');
+  await user.click(screen.getByRole('tab', { name: 'Timeline' }));
+  const show = screen.getByRole('combobox', { name: 'Show' });
+  expect(show).toHaveValue('flagged');
+  const expectStripLabel = () => {
+    expect(screen.getByText('Activity in shown lanes')).toBeVisible();
+    expect(screen.getByRole('img', { name: /^Activity in shown lanes/ })).toBeInTheDocument();
+  };
+  expectStripLabel();
+  await user.selectOptions(show, 'all');
+  expectStripLabel();
 });
 
 test('the Timeline tab lays out the flagged lineage as lanes, replays moments and opens a lane in the detail pane', async () => {
