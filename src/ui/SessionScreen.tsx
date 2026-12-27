@@ -72,8 +72,7 @@ function FilePicker({ label, primary }: { label: string; primary?: boolean }) {
     const pick = async () => {
       setError(null);
       try {
-        const picked = await pickCaptureFiles();
-        if (picked.length > 0) await c.loadFiles(picked.map(p => p.file), picked.map(p => p.handle));
+        await c.loadFilesFrom(pickCaptureFiles);
       } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     };
     return (
@@ -282,7 +281,8 @@ function SampleNote() {
   if (!sample) return null;
   const load = async () => {
     setError(null);
-    try { await c.loadFiles([await sampleFile(sample)]); } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    try { await c.loadFilesFrom(async () => [{ file: await sampleFile(sample), handle: null }]); }
+    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
   };
   return (
     <aside className="sample-note" aria-label={`About the ${sample.title} sample`}>
@@ -333,7 +333,7 @@ export function SessionScreen() {
     if (!takesCaptures) return;
     if (!handlesSupported()) { void c.loadFiles([...e.dataTransfer.files]); return; }
     // The items are readable only during this event: sourcedFromDrop takes them before its first await.
-    void sourcedFromDrop(e.dataTransfer).then(list => c.loadFiles(list.map(x => x.file), list.map(x => x.handle)));
+    void c.loadFilesFrom(() => sourcedFromDrop(e.dataTransfer));
   };
 
   return (

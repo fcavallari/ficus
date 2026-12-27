@@ -8,7 +8,7 @@ import { SEVERITY_RANK, type Severity } from '../rules/rules';
 import type { QueueItem } from '../rules/engine';
 import { queueItemFor } from '../rules/group';
 import { importSession, parseExport, reimportSession, riskyRoutine, riskyRoutineWarning, type SessionExport } from '../session/export';
-import { forgetCaptureFiles, handlesSupported, rememberCaptureFile, rememberedCaptureFiles, reopenCaptureFile, type CaptureFileHandle } from '../session/capture-files';
+import { forgetCaptureFiles, handlesSupported, rememberCaptureFile, rememberedCaptureFiles, reopenCaptureFile, type CaptureFileHandle, type Sourced } from '../session/capture-files';
 import { folderSupported, pickFolder, rememberedFolder, rememberFolder, type DirHandle } from '../session/folder';
 import { evictLru, MAX_LOADED_BYTES, touch } from '../session/lru';
 import { applyRoutine, isRiskyRoutine, NO_IDENTITY, programKey, routineImpact, type RoutineResult } from '../session/routine';
@@ -18,6 +18,7 @@ import { DEFAULT_FILTERS, toggleStatus, type TriageFilters } from './triage-mode
 
 export type View = 'triage' | 'tree' | 'timeline' | 'confirmed';
 export interface Progress { fileName: string; bytes: number; total: number }
+type CaptureSource = () => Promise<Sourced[]>;
 /** The last verdict pressed (button or key), so it can be taken back: on which capture, from what, to what. */
 export interface LastVerdict {
   procKey: string; fingerprint: string; from: Status; to: Status; name: string;
@@ -83,10 +84,13 @@ export interface SessionCtx {
   /** The Confirmed tab's export choices. They live here so they survive a trip to another tab. */
   exportOpts: { includeEnv: boolean; redactArgs: boolean };
   setExportOpts(patch: Partial<{ includeEnv: boolean; redactArgs: boolean }>): void;
-  openSession(id: string): Promise<void>;
+  /** Opens the session and, if given, starts reading its capture files once it is open. */
+  openSession(id: string, acquire?: CaptureSource): Promise<void>;
   closeSession(): void;
   /** `handles[i]`, where given, is where `files[i]` came from: it is remembered so the capture can be reloaded. */
   loadFiles(files: File[], handles?: (CaptureFileHandle | null)[]): Promise<void>;
+  /** Starts file acquisition now and loads its result only while the same session remains open. */
+  loadFilesFrom(acquire: CaptureSource): Promise<void>;
   /** The open session's remembered capture files, by fingerprint (Chromium only; empty elsewhere). */
   captureFiles: Map<string, CaptureFileHandle>;
   /**
@@ -262,32 +266,6 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     void refreshSessions();
   }, [refreshSessions, cancelLoads]);
 
-  const openSession = useCallback(async (id: string) => {
-    const token = ++openToken.current;
-    let s: Session | undefined;
-    let recs: CaptureRec[]; let vs: Verdict[]; let rs: RoutineRec[];
-    try {
-      s = (await store.listSessions()).find(x => x.id === id);
-      if (!s) return;
-      [recs, vs, rs] = await Promise.all([store.listCaptures(id), store.listVerdicts(id), store.listRoutine(id)]);
-    } catch (e) { report('Could not open the session', e); return; }
-    if (token !== openToken.current) return;
-    gen.current++;   // loads still running for the previous session are now stale: stop their workers
-    cancelLoads();
-    queue.current = Promise.resolve();   // …and the new session's loads must not wait for them
-    writes.current = Promise.resolve();
-    sessionId.current = id;
-    verdictRef.current = vs;
-    stored.current = new Map(vs.map(v => [`${v.fingerprint}|${v.procKey}`, v]));
-    setSession(s); setCapRecs(recs); setAllVerdicts(vs); setRoutine(rs); setCaptureFiles(new Map());
-    if (handlesSupported()) {
-      // Best-effort: without them the captures are re-added by hand, as in browsers that have no handles.
-      rememberedCaptureFiles(id).then(m => { if (token === openToken.current) setCaptureFiles(m); }, () => { /* see above */ });
-    }
-    setCaptures(new Map()); setActiveFp(null); setView('triage'); setSelected(null); setSelectedItem(null); setFocus(null); setTriageFilters(DEFAULT_FILTERS); setProgress(null); setLoadError(null);
-    setTriageOrigin(null); setLastVerdict(null);
-  }, [store, report, cancelLoads]);
-
   const renameSession = useCallback(async (id: string, name: string) => {
     try { await store.renameSession(id, name); } catch (e) { report('Could not rename the session', e); return; }
     if (sessionId.current === id) setSession(s => (s ? { ...s, name } : s));
@@ -367,6 +345,46 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     return queue.current;
   }, [loadOne]);
 
+  const loadFilesFrom = useCallback(async (acquire: CaptureSource): Promise<void> => {
+    if (sessionId.current === null) return;
+    const signal = loadAbort.current.signal;
+    try {
+      // Start in the original event handler so the picker and drop still have browser access.
+      const files = await acquire();
+      if (signal.aborted) return;
+      return loadFiles(files.map(x => x.file), files.map(x => x.handle));
+    } catch (e) {
+      if (!signal.aborted) throw e;
+    }
+  }, [loadFiles]);
+
+  const openSession = useCallback(async (id: string, acquire?: CaptureSource) => {
+    const token = ++openToken.current;
+    let s: Session | undefined;
+    let recs: CaptureRec[]; let vs: Verdict[]; let rs: RoutineRec[];
+    try {
+      s = (await store.listSessions()).find(x => x.id === id);
+      if (!s) return;
+      [recs, vs, rs] = await Promise.all([store.listCaptures(id), store.listVerdicts(id), store.listRoutine(id)]);
+    } catch (e) { report('Could not open the session', e); return; }
+    if (token !== openToken.current) return;
+    gen.current++;   // loads still running for the previous session are now stale: stop their workers
+    cancelLoads();
+    queue.current = Promise.resolve();   // …and the new session's loads must not wait for them
+    writes.current = Promise.resolve();
+    sessionId.current = id;
+    verdictRef.current = vs;
+    stored.current = new Map(vs.map(v => [`${v.fingerprint}|${v.procKey}`, v]));
+    setSession(s); setCapRecs(recs); setAllVerdicts(vs); setRoutine(rs); setCaptureFiles(new Map());
+    if (handlesSupported()) {
+      // Best-effort: without them the captures are re-added by hand, as in browsers that have no handles.
+      rememberedCaptureFiles(id).then(m => { if (token === openToken.current) setCaptureFiles(m); }, () => { /* see above */ });
+    }
+    setCaptures(new Map()); setActiveFp(null); setView('triage'); setSelected(null); setSelectedItem(null); setFocus(null); setTriageFilters(DEFAULT_FILTERS); setProgress(null); setLoadError(null);
+    setTriageOrigin(null); setLastVerdict(null);
+    if (acquire) await loadFilesFrom(acquire);
+  }, [store, report, cancelLoads, loadFilesFrom]);
+
   const reloadCaptures = useCallback(async (fingerprints?: string[]) => {
     const sid = sessionId.current;
     if (!sid) return;
@@ -398,10 +416,9 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     void (async () => {
       const file = await fetchDevFixture(name);
       const s = (await store.listSessions()).find(x => x.name === 'dev') ?? await store.createSession('dev');
-      await openSession(s.id);
-      await loadFiles([file]);
+      await openSession(s.id, async () => [{ file, handle: null }]);
     })().catch(e => { setLoadError(message(e)); });
-  }, [store, openSession, loadFiles]);
+  }, [store, openSession]);
 
   const setActive = useCallback((fp: string) => {
     setActiveFp(fp); setSelected(null); setSelectedItem(null); setFocus(null); setTriageOrigin(null);
@@ -589,7 +606,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     reimportSession: reimport, saveFolder, chooseSaveFolder,
     session, capRecs, captures, active, capture, view, allVerdicts, verdicts, routine, routineKeys, triage,
     triageOrigin, returnToTriage, lastVerdict, undoLastVerdict,
-    selected, selectedItem, focusId: focus?.id ?? null, focusNonce: focus?.n ?? 0, triageFilters, updateTriageFilters, progress, loadError, exportOpts, setExportOpts, openSession, closeSession, loadFiles, captureFiles, reloadCaptures, setActive, setView: changeView,
+    selected, selectedItem, focusId: focus?.id ?? null, focusNonce: focus?.n ?? 0, triageFilters, updateTriageFilters, progress, loadError, exportOpts, setExportOpts, openSession, closeSession, loadFiles, loadFilesFrom, captureFiles, reloadCaptures, setActive, setView: changeView,
     setVerdict, toggleVerdict, setNote, addRoutine, removeRoutine, selectProc, selectItem, showInTree,
   };
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;

@@ -53,8 +53,7 @@ export function StartScreen() {
       const name = sampleSessionName(sample);
       const session = c.sessions.find(x => x.name === name) ?? await c.createSession(name);
       if (!session) return;   // the banner explains
-      await c.openSession(session.id);
-      await c.loadFiles([await sampleFile(sample)]);
+      await c.openSession(session.id, async () => [{ file: await sampleFile(sample), handle: null }]);
     } catch (e) {
       setSampleError(`Could not open ${sample.title}: ${e instanceof Error ? e.message : String(e)}`);
     } finally { setOpening(null); }
