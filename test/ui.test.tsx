@@ -2246,12 +2246,58 @@ test('"Open without it" opens the session as this browser holds it', async () =>
   expect((await store.listVerdicts(s.id)).map(v => v.status)).toEqual(['confirmed']);
 });
 
-test('a saved copy older than this browser’s changes is offered with a warning that they would be lost', async () => {
-  const { s, dir } = await savedCopyThatDiffers();
-  dir.files[saveFileName(s)]!.lastModified = Date.parse(s.updated) - 60_000;
+test('an older backup warns about newer edits even when the file has a newer timestamp', async () => {
+  const { store, s, dir } = await savedCopyThatDiffers();
+  const [current] = await store.listVerdicts(s.id);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(dir.files[saveFileName(s)]!.lastModified - 1);
+    await store.setVerdict({ ...current!, note: 'newer local note' });
+  } finally { vi.useRealTimers(); }
+
   render(<App />);
   await user.click(await screen.findByRole('button', { name: 'lab' }));
-  expect(await screen.findByText(/This browser has changes made after the file was saved; they would be lost/)).toBeInTheDocument();
+  expect(await screen.findByText(/This backup is older than changes in this browser/)).toBeInTheDocument();
+});
+
+test('reimport keeps a note saved by another tab after the prompt appeared', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    const { store, s } = await savedCopyThatDiffers();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'lab' }));
+    const offer = await screen.findByRole('region', { name: 'Saved copy of lab' });
+
+    const editor = await openStore();
+    const [current] = await editor.listVerdicts(s.id);
+    await editor.setVerdict({ ...current!, note: 'saved after the prompt' });
+
+    await user.click(within(offer).getByRole('button', { name: 'Reimport and open' }));
+    expect(await within(offer).findByRole('alert')).toHaveTextContent(/changed while.*review/i);
+    expect(offer).toHaveTextContent('This backup is older than changes in this browser.');
+    expect(await store.listVerdicts(s.id)).toMatchObject([{ status: 'confirmed', note: 'saved after the prompt' }]);
+
+    await user.click(within(offer).getByRole('button', { name: 'Reimport and open' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'lab' })).toBeInTheDocument();
+    expect(await store.listVerdicts(s.id)).toMatchObject([{ status: 'benign', note: 'from the file' }]);
+  } finally { vi.useRealTimers(); }
+});
+
+test('a stale reimport offer opens local data when it now matches the backup', async () => {
+  const { store, s } = await savedCopyThatDiffers();
+  render(<App />);
+  await user.click(await screen.findByRole('button', { name: 'lab' }));
+  const offer = await screen.findByRole('region', { name: 'Saved copy of lab' });
+
+  const editor = await openStore();
+  const [current] = await editor.listVerdicts(s.id);
+  const snapshot = { ...current!.snapshot, args: ['osascript', 'local argument'] };
+  await editor.setVerdict({ ...current!, status: 'benign', note: 'from the file', snapshot });
+
+  await user.click(within(offer).getByRole('button', { name: 'Reimport and open' }));
+  expect(await screen.findByRole('heading', { level: 1, name: 'lab' })).toBeInTheDocument();
+  expect(await store.listVerdicts(s.id)).toMatchObject([{ snapshot }]);
 });
 
 test.each(['addition', 'removal'] as const)('reimport warns when a routine mark %s is newer than the backup', async change => {
@@ -2280,7 +2326,7 @@ test.each(['addition', 'removal'] as const)('reimport warns when a routine mark 
 
     await user.click(open);
     const offer = await screen.findByRole('region', { name: 'Saved copy of lab' });
-    expect(offer).toHaveTextContent('This browser has changes made after the file was saved; they would be lost.');
+    expect(offer).toHaveTextContent('This backup is older than changes in this browser.');
     await user.click(within(offer).getByRole('button', { name: 'Reimport and open' }));
     await screen.findByRole('heading', { level: 1, name: 'lab' });
     expect(await store.listRoutine(s.id)).toEqual(copy.routine);

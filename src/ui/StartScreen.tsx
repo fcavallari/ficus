@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { diffExport, riskyRoutineWarning, type ExportDiff } from '../session/export';
-import { findSavedCopy, folderSupported, permitted, type SavedCopy } from '../session/folder';
-import type { Session } from '../session/store';
+import { findSavedCopy, folderSupported, permitted, savedCopyRevision, type SavedCopy } from '../session/folder';
+import { SessionRevisionChanged, type Session } from '../session/store';
 import { Canopy, RootField, RootSwatch, TRUNKS, Wordmark } from './Brand';
 import { ImportSession } from './ConfirmedTab';
 import { guideHref } from './route';
@@ -22,6 +22,8 @@ const when = (iso: string): string => {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 };
 
+interface SavedCopyOffer { session: Session; folder: string; copy: SavedCopy; diff: ExportDiff }
+
 /**
  * The home page. A gameleira runs through it: the crown beside the introduction, one limb across the sheet, a root from
  * the limb's end down the session list (each session is a node on it), and on the right the roots that reached the
@@ -36,8 +38,9 @@ export function StartScreen() {
   /** The session being looked up in the save folder before it opens. */
   const [checking, setChecking] = useState<string | null>(null);
   /** A saved copy that differs from what this browser holds, offered for reimport in its session's row. */
-  const [offer, setOffer] = useState<{ session: Session; folder: string; copy: SavedCopy; diff: ExportDiff } | null>(null);
+  const [offer, setOffer] = useState<SavedCopyOffer | null>(null);
   const [offerError, setOfferError] = useState<string | null>(null);
+  const [reimporting, setReimporting] = useState(false);
   /** The bundled sample being opened, so its card cannot be pressed twice. */
   const [opening, setOpening] = useState<string | null>(null);
   const [sampleError, setSampleError] = useState<string | null>(null);
@@ -59,6 +62,13 @@ export function StartScreen() {
     } finally { setOpening(null); }
   };
 
+  const readOffer = async (id: string, folder: string, copy: SavedCopy): Promise<SavedCopyOffer | null> => {
+    const current = await c.store.readSession(id);
+    if (!current) return null;
+    const { session, captures, verdicts, routine } = current;
+    return { session, folder, copy, diff: diffExport(copy.data, captures, verdicts, routine) };
+  };
+
   /**
    * Opens a session, first looking in the folder Save session writes into for a saved copy of it. When one turns up
    * and it differs from what this browser holds, the session's row asks whether to reimport it instead of opening.
@@ -73,16 +83,11 @@ export function StartScreen() {
         if (await permitted(dir, 'read', true)) {
           const copy = await findSavedCopy(dir, s);
           if (copy) {
-            const [caps, vs, rs] = await Promise.all([c.store.listCaptures(s.id), c.store.listVerdicts(s.id), c.store.listRoutine(s.id)]);
-            const diff = diffExport(copy.data, caps, vs, rs);
-            if (!diff.same) {
-              // The home list can be older than the edits we just read, for example after a change in another tab.
-              const session = (await c.store.listSessions()).find(current => current.id === s.id);
-              if (session) {
-                setOfferError(null);
-                setOffer({ session, folder: dir.name, copy, diff });
-                return;
-              }
+            const next = await readOffer(s.id, dir.name, copy);
+            if (next && !next.diff.same) {
+              setOfferError(null);
+              setOffer(next);
+              return;
             }
           }
         }
@@ -90,14 +95,29 @@ export function StartScreen() {
     }
     await c.openSession(s.id);
   };
-  const reimport = async (id: string, copy: SavedCopy) => {
+  const reimport = async ({ session, folder, copy }: SavedCopyOffer) => {
     setOfferError(null);
-    try { await c.reimportSession(id, copy.data); } catch (e) {
-      setOfferError(`Could not reimport ${copy.fileName}: ${e instanceof Error ? e.message : String(e)}`);
-      return;
+    setReimporting(true);
+    try {
+      await c.reimportSession(session.id, copy.data, session.updated);
+      setOffer(null);
+      await c.openSession(session.id);
+    } catch (e) {
+      if (e instanceof SessionRevisionChanged) {
+        const refreshed = await readOffer(session.id, folder, copy).catch(() => null);
+        if (refreshed?.diff.same) {
+          setOffer(null);
+          await c.openSession(session.id);
+          return;
+        }
+        if (refreshed) setOffer(refreshed);
+        setOfferError(`${e.message} ${refreshed ? 'Review the updated comparison before reimporting again.' : 'Reopen this session to check the backup again.'}`);
+      } else {
+        setOfferError(`Could not reimport ${copy.fileName}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    } finally {
+      setReimporting(false);
     }
-    setOffer(null);
-    await c.openSession(id);
   };
 
   const create = async (e: FormEvent) => {
@@ -181,8 +201,8 @@ export function StartScreen() {
               {c.sessions.map(s => (
                 <li key={s.id} className={renaming === s.id || offer?.session.id === s.id ? 'node editing' : 'node srow'}>
                   {offer?.session.id === s.id ? (
-                    <ReimportOffer session={offer.session} folder={offer.folder} copy={offer.copy} diff={offer.diff} error={offerError}
-                      onReimport={() => { void reimport(s.id, offer.copy); }}
+                    <ReimportOffer {...offer} error={offerError} busy={reimporting}
+                      onReimport={() => { void reimport(offer); }}
                       onOpen={() => { setOffer(null); void c.openSession(s.id); }}
                       onCancel={() => { setOffer(null); }} />
                   ) : renaming === s.id ? (
@@ -193,7 +213,7 @@ export function StartScreen() {
                     </form>
                   ) : (
                     <>
-                      <button className="link sname truncate" aria-busy={checking === s.id} disabled={checking !== null}
+                      <button className="link sname truncate" aria-busy={checking === s.id} disabled={checking !== null || reimporting}
                         onClick={() => { void open(s); }}>{s.name}</button>
                       <span className="num">{count(s.id)} <span className="muted">{count(s.id) === 1 ? 'capture' : 'captures'}</span></span>
                       <span className="mono muted when">{checking === s.id
@@ -296,26 +316,25 @@ const plural = (n: number, one: string, many: string): string => `${n} ${n === 1
 const counts = (d: ExportDiff['file']): string => `${plural(d.reviewed, 'reviewed process', 'reviewed processes')}, ${plural(d.routine, 'routine mark', 'routine marks')}`;
 
 /** Shown in a session's row instead of opening it, when the save folder holds a copy that differs from this browser's. */
-function ReimportOffer({ session, folder, copy, diff, error, onReimport, onOpen, onCancel }: {
-  session: Session; folder: string; copy: SavedCopy; diff: ExportDiff; error: string | null;
+function ReimportOffer({ session, folder, copy, diff, error, busy, onReimport, onOpen, onCancel }: SavedCopyOffer & {
+  error: string | null; busy: boolean;
   onReimport(): void; onOpen(): void; onCancel(): void;
 }) {
   const saved = new Date(copy.lastModified).toISOString();
-  // Something changed here after the file was written: reimporting would drop it.
-  const newerHere = session.updated > saved;
+  const newerHere = Date.parse(session.updated) > savedCopyRevision(copy);
   return (
     <section className="reimport" aria-label={`Saved copy of ${session.name}`}>
       <h3>A saved copy of “{session.name}” is in “{folder}”</h3>
       <p className="small"><span className="mono">{copy.fileName}</span>, saved {when(saved)}.{' '}
         {copy.byId ? null : <span className="warn">It was saved from another session with the same name. </span>}
         The file has {counts(diff.file)}; this browser has {counts(diff.stored)}.</p>
-      <p className="muted small">Reimporting replaces this session’s verdicts, notes and routine marks with the file’s.
-        {newerHere && <> <span className="warn">This browser has changes made after the file was saved; they would be lost.</span></>}</p>
+      <p className="muted small">Reimporting replaces this session’s captures, verdicts, notes and routine marks with the file’s.
+        {newerHere && <> <span className="warn">This backup is older than changes in this browser. Reimporting would discard those changes.</span></>}</p>
       {diff.riskyRoutine.length > 0 && <p className="warn small">{riskyRoutineWarning(diff.riskyRoutine)} Reimport only if you meant to mark {diff.riskyRoutine.length === 1 ? 'it' : 'them'}.</p>}
       <div className="acts">
-        <button className="primary accent" onClick={onReimport}>Reimport and open</button>
-        <button className="ghost" onClick={onOpen}>Open without it</button>
-        <button className="ghost" onClick={onCancel}>Cancel</button>
+        <button className="primary accent" onClick={onReimport} disabled={busy}>Reimport and open</button>
+        <button className="ghost" onClick={onOpen} disabled={busy}>Open without it</button>
+        <button className="ghost" onClick={onCancel} disabled={busy}>Cancel</button>
       </div>
       {error && <p role="alert" className="error">{error}</p>}
     </section>

@@ -45,7 +45,7 @@ export interface SessionCtx {
   /** Null when the file marks a risky program routine and the person declined. */
   importSessionFile(file: File): Promise<Session | null>;
   /** Swaps session `id`'s captures, verdicts, notes and routine marks for the file's; it keeps its name. Rejects with a readable message. */
-  reimportSession(id: string, data: SessionExport): Promise<void>;
+  reimportSession(id: string, data: SessionExport, expectedUpdated: string): Promise<void>;
   /** The folder Save session writes into and opening a session looks in. Null until one is chosen, and where the browser cannot. */
   saveFolder: DirHandle | null;
   /** Asks for a folder and remembers it. Resolves null when the picker was closed. */
@@ -380,8 +380,8 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     return s;
   }, [store, refreshSessions]);
 
-  const reimport = useCallback(async (id: string, data: SessionExport) => {
-    await mutateSession(id, () => reimportSession(store, id, data));
+  const reimport = useCallback(async (id: string, data: SessionExport, expectedUpdated: string) => {
+    await mutateSession(id, () => reimportSession(store, id, data, expectedUpdated));
     await refreshSessions();
   }, [store, mutateSession, refreshSessions]);
 
@@ -397,7 +397,6 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     };
     // Same fingerprint as a stored capture: the store updates size and counts and keeps the verdicts' key.
     await store.upsertCapture(rec);
-    store.touchSession(sid).catch(() => { /* best-effort: only the "updated" time is lost */ });
     if (handle) {
       rememberCaptureFile(sid, cap.fingerprint, handle).catch(() => { /* it can still be reloaded until the tab closes */ });
       if (live()) setCaptureFiles(m => new Map(m).set(cap.fingerprint, handle));

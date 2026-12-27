@@ -61,10 +61,17 @@ export interface SavedCopy {
   byId: boolean;
 }
 
+/** Older exports can lack an embedded revision. */
+export function savedCopyRevision(copy: SavedCopy): number {
+  const updated = copy.data.session.updated;
+  const revision = typeof updated === 'string' ? Date.parse(updated) : NaN;
+  return Number.isFinite(revision) ? revision : copy.lastModified;
+}
+
 /**
  * The saved file of `session` in `dir`, if there is one: a session file whose name has the session's id hash or starts
  * with its name, and whose content has the same session id or, failing that, the same session name. A file with the
- * same id wins over one with the same name; among equals, the newest. Unreadable or invalid files are skipped.
+ * same id wins over one with the same name; among equals, the latest revision wins. Unreadable or invalid files are skipped.
  */
 export async function findSavedCopy(dir: DirHandle, session: Pick<Session, 'id' | 'name'>): Promise<SavedCopy | null> {
   const hash = `.${idHash(session.id)}.`;
@@ -81,7 +88,8 @@ export async function findSavedCopy(dir: DirHandle, session: Pick<Session, 'id' 
       if (!byId && data.session.name !== session.name) continue;
       copy = { fileName: entry.name, lastModified: file.lastModified, data, byId };
     } catch { continue; }
-    if (!best || (copy.byId && !best.byId) || (copy.byId === best.byId && copy.lastModified > best.lastModified)) best = copy;
+    if (!best || (copy.byId && !best.byId) || (copy.byId === best.byId &&
+      (savedCopyRevision(copy) - savedCopyRevision(best) || copy.lastModified - best.lastModified) > 0)) best = copy;
   }
   return best;
 }

@@ -37,14 +37,15 @@ export const redactArgv = (args: string[] | null): string[] | null => (args === 
 export async function exportSession(
   store: Store, sessionId: string, opts: { includeEnv: boolean; redactArgs?: boolean }, loaded?: Map<string, LoadedCapture>,
 ): Promise<SessionExport> {
-  const session = (await store.listSessions()).find(s => s.id === sessionId);
-  if (!session) throw new Error(`no such session: ${sessionId}`);
-  const captures = (await store.listCaptures(sessionId)).sort((a, b) => cmp(a.fingerprint, b.fingerprint));
+  const saved = await store.readSession(sessionId);
+  if (!saved) throw new Error(`no such session: ${sessionId}`);
+  const { session } = saved;
+  const captures = saved.captures.sort((a, b) => cmp(a.fingerprint, b.fingerprint));
   const redact = (sn: VerdictSnapshot): VerdictSnapshot => (opts.redactArgs ? { ...sn, args: redactArgv(sn.args) } : sn);
-  const verdicts = (await store.listVerdicts(sessionId))
+  const verdicts = saved.verdicts
     .sort((a, b) => cmp(a.fingerprint, b.fingerprint) || cmp(a.procKey, b.procKey))
     .map(v => (opts.redactArgs ? { ...v, snapshot: redact(v.snapshot) } : v));
-  const routine = (await store.listRoutine(sessionId)).sort((a, b) => cmp(a.programKey, b.programKey));
+  const routine = saved.routine.sort((a, b) => cmp(a.programKey, b.programKey));
 
   const details: Record<string, ProcessDetail> = {};
   for (const v of verdicts) {
@@ -134,9 +135,9 @@ export async function importSession(store: Store, data: SessionExport): Promise<
  * Replaces the captures, verdicts and routine marks of session `sessionId` with the file's; the session keeps its name
  * and id. Validated first and written in one transaction, so a bad file changes nothing.
  */
-export async function reimportSession(store: Store, sessionId: string, data: SessionExport): Promise<void> {
+export async function reimportSession(store: Store, sessionId: string, data: SessionExport, expectedUpdated?: string): Promise<void> {
   validateExport(data);
-  await store.replaceAll(sessionId, data.captures, data.verdicts, importedRoutine(data));
+  await store.replaceAll(sessionId, data.captures, data.verdicts, importedRoutine(data), expectedUpdated);
 }
 
 /** The parsed export in `text`, or a readable error. Writes nothing. */
