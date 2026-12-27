@@ -2143,6 +2143,41 @@ test('a saved copy older than this browser’s changes is offered with a warning
   expect(await screen.findByText(/This browser has changes made after the file was saved; they would be lost/)).toBeInTheDocument();
 });
 
+test.each(['addition', 'removal'] as const)('reimport warns when a routine mark %s is newer than the backup', async change => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    const store = await openStore();
+    const s = await store.createSession('lab');
+    const mark = { sessionId: s.id, programKey: '-|-|/bin/ls', label: 'ls', added: s.created };
+    if (change === 'removal') await store.addRoutine(mark);
+
+    const saved = new Date('2026-01-01T00:00:01Z');
+    const copy = await exportSession(store, s.id, { includeEnv: false });
+    const dir = fakeFolder('cases', { [saveFileName(s)]: { text: JSON.stringify(copy), lastModified: saved.getTime() } });
+    folderBrowser(dir);
+    folderMemory.dir = dir;
+    render(<App store={store} />);
+    const open = await screen.findByRole('button', { name: 'lab' });
+
+    // The home page already has its session list when another tab makes the edit.
+    const editor = await openStore();
+    const edited = new Date('2026-01-01T00:00:02Z');
+    vi.setSystemTime(edited);
+    if (change === 'addition') await editor.addRoutine({ ...mark, added: edited.toISOString() });
+    else await editor.removeRoutine(s.id, mark.programKey);
+
+    await user.click(open);
+    const offer = await screen.findByRole('region', { name: 'Saved copy of lab' });
+    expect(offer).toHaveTextContent('This browser has changes made after the file was saved; they would be lost.');
+    await user.click(within(offer).getByRole('button', { name: 'Reimport and open' }));
+    await screen.findByRole('heading', { level: 1, name: 'lab' });
+    expect(await store.listRoutine(s.id)).toEqual(copy.routine);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test('a saved copy that matches this browser opens the session without asking', async () => {
   const store = await openStore();
   const s = await store.createSession('lab');

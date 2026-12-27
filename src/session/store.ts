@@ -24,7 +24,9 @@ export interface Store {
   listCaptures(sessionId: string): Promise<CaptureRec[]>;
   setVerdict(v: Verdict): Promise<void>;
   listVerdicts(sessionId: string, fingerprint?: string): Promise<Verdict[]>;
+  /** Writes the mark and bumps its session's updated time in one transaction. */
   addRoutine(r: RoutineRec): Promise<void>;
+  /** Removes the mark and bumps its session's updated time in one transaction if the mark exists. */
   removeRoutine(sessionId: string, programKey: string): Promise<void>;
   listRoutine(sessionId: string): Promise<RoutineRec[]>;
   /** Creates a session named `name` and stores all rows under it in ONE transaction: all or nothing. */
@@ -88,6 +90,31 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
     return db;
   };
 
+  const changeRoutine = async (sessionId: string, programKey: string, mark?: RoutineRec): Promise<void> => {
+    const tx = (await conn()).transaction(['sessions', 'routine'], 'readwrite');
+    const sessions = tx.objectStore('sessions');
+    const routine = tx.objectStore('routine');
+    const key: [string, string] = [sessionId, programKey];
+    const change = async () => {
+      const session = await sessions.get(sessionId);
+      if (mark) {
+        if (!session) throw new Error(`no such session: ${sessionId}`);
+        await routine.put(mark);
+      } else {
+        if ((await routine.getKey(key)) === undefined) return;
+        await routine.delete(key);
+      }
+      if (session) await sessions.put({ ...session, updated: now() });
+    };
+    try {
+      await Promise.all([tx.done, change()]);
+    } catch (e) {
+      try { tx.abort(); } catch { /* the transaction already ended */ }
+      await tx.done.catch(() => { /* report the original write error */ });
+      throw e;
+    }
+  };
+
   return {
     async listSessions() {
       const all = await (await conn()).getAll('sessions');
@@ -134,12 +161,8 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
     },
     listVerdicts: async (sessionId, fingerprint) =>
       (await conn()).getAll('verdicts', fingerprint === undefined ? prefixRange(sessionId) : prefixRange(sessionId, fingerprint)),
-    async addRoutine(r) {
-      await (await conn()).put('routine', r);
-    },
-    async removeRoutine(sessionId, programKey) {
-      await (await conn()).delete('routine', [sessionId, programKey]);
-    },
+    addRoutine: r => changeRoutine(r.sessionId, r.programKey, r),
+    removeRoutine: (sessionId, programKey) => changeRoutine(sessionId, programKey),
     listRoutine: async sessionId => (await conn()).getAll('routine', prefixRange(sessionId)),
     async importAll(sessionName, captures, verdicts, routine) {
       const t = now();
