@@ -118,6 +118,8 @@ export interface SessionCtx {
   toggleVerdict(procId: ProcId, pressed: 'confirmed' | 'benign', fingerprint?: string): Promise<void>;
   /** Saves only the note. Resolves true once the note is stored. */
   setNote(procId: ProcId, note: string, fingerprint: string): Promise<boolean>;
+  /** The last saved text for a note with a failed edit. */
+  savedNoteAfterFailure(procId: ProcId, fingerprint: string): string | undefined;
   /** Resolves false when refused (no program identity) or declined at the risky-program prompt. */
   addRoutine(img: Image): Promise<boolean>;
   removeRoutine(key: string): Promise<void>;
@@ -166,8 +168,9 @@ function withStoreDeadline<T>(run: (signal: AbortSignal) => Promise<T>): Promise
 
 const now = (): string => new Date().toISOString();
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
-const storedVerdictKey = (v: Verdict): string => `${v.fingerprint}|${v.procKey}`;
+const storedVerdictKey = (v: Pick<Verdict, 'fingerprint' | 'procKey'>): string => `${v.fingerprint}|${v.procKey}`;
 type VerdictField = 'status' | 'note';
+const verdictEditKey = (key: string, field: VerdictField): string => `verdict:${key}:${field}`;
 
 interface SessionVerdicts {
   /** Includes queued changes so a new edit can keep a note that is still being written. */
@@ -216,7 +219,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   const verdictState = useRef<SessionVerdicts | null>(null);
   /** Queues survive navigation. Keep closed sessions here only while they have writes to finish. */
   const pendingEdits = useRef(new Map<string, SessionVerdicts>());
-  /** A failed edit keeps exports blocked until a successful edit supersedes it. */
+  /** A failed edit keeps exports blocked until it is saved or discarded. */
   const failedEdits = useRef(new Map<string, Map<string, Error>>());
   const noteFlush = useRef<(() => void) | null>(null);
   const sessionMutations = useRef(new Map<string, Promise<void>>());
@@ -270,7 +273,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       return enqueue(id, state, async () => {
         if (!current()) throw canceled();
         const failure = failedEdits.current.get(id)?.values().next().value;
-        if (failure) throw new Error(`Export blocked by unsaved edits. Retry the edit before exporting. ${failure.message}`);
+        if (failure) throw new Error(`Export blocked by unsaved edits. Retry the edit or discard a failed note before exporting. ${failure.message}`);
         const result = await withStoreDeadline(read);
         if (!current()) throw canceled();
         return result;
@@ -617,19 +620,22 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     }
     const batch = [...edits.values()];
     state.latest = [...state.latest.filter(v => !edits.has(storedVerdictKey(v))), ...batch];
-    const changed = field === 'both' ? ['status', 'note'] : [field];
-    const fields = [...edits.keys()].flatMap(key => changed.map(name => `verdict:${key}:${name}`));
+    const changed: VerdictField[] = field === 'both' ? ['status', 'note'] : [field];
+    const fields = [...edits.keys()].flatMap(key => changed.map(name => verdictEditKey(key, name)));
     let written: Verdict[] = [];
     return queueEdit(s.id, state, fields, signal => {
       // An unchanged field comes from the committed row. A failed status edit must not ride along with a later note.
-      written = batch.map(v => {
+      written = batch.flatMap(v => {
         const saved = state.stored.get(storedVerdictKey(v));
-        return {
+        // Returning to the committed note resolves only its failure and needs no write.
+        if (field === 'note' && v.note === (saved?.note ?? '')) return [];
+        return [{
           ...v,
           status: field === 'note' ? saved?.status ?? 'unreviewed' : v.status,
           note: field === 'status' ? saved?.note ?? '' : v.note,
-        };
+        }];
       });
+      if (written.length === 0) return Promise.resolve();
       return written.length === 1 ? store.setVerdict(written[0]!, signal) : store.setVerdicts(written, signal);
     }, error => {
       if (!error) for (const v of written) state.stored.set(storedVerdictKey(v), v);
@@ -643,7 +649,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       setAllVerdicts(state.latest);
       if (error instanceof StoreTimeout) setStoreError('Could not confirm the verdict was saved (the store is not responding); it may still be saved.');
       else if (error) report('Could not save the verdict', error);
-      else setSession(cur => (cur && cur.updated < updated ? { ...cur, updated } : cur));
+      else if (written.length > 0) setSession(cur => (cur && cur.updated < updated ? { ...cur, updated } : cur));
     });
   }, [store, queueEdit, report]);
 
@@ -687,6 +693,15 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     return (await save([procId], fingerprint, 'note', prev => ({ status: prev?.status ?? 'unreviewed', note }))) === null;
   }, [save]);
 
+  const savedNoteAfterFailure = useCallback((procKey: ProcId, fingerprint: string) => {
+    const id = sessionId.current;
+    const key = storedVerdictKey({ fingerprint, procKey });
+    if (id && failedEdits.current.get(id)?.has(verdictEditKey(key, 'note'))) {
+      return verdictState.current?.stored.get(key)?.note ?? '';
+    }
+    return undefined;
+  }, []);
+
   const addRoutine = useCallback(async (img: Image): Promise<boolean> => {
     const sid = sessionId.current;
     const key = programKey(img);
@@ -728,7 +743,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     session, capRecs, captures, active, capture, view, allVerdicts, prepareExport, registerNoteFlush, verdicts, routine, routineKeys, triage,
     triageOrigin, returnToTriage, lastVerdict, undoLastVerdict,
     selected, selectedItem, focusId: focus?.id ?? null, focusNonce: focus?.n ?? 0, triageFilters, updateTriageFilters, progress, loadError, exportOpts, setExportOpts, openSession, closeSession, loadFiles, loadFilesFrom, captureFiles, reloadCaptures, setActive, setView: changeView,
-    setVerdict, toggleVerdict, setNote, addRoutine, removeRoutine, selectProc, selectItem, showInTree,
+    setVerdict, toggleVerdict, setNote, savedNoteAfterFailure, addRoutine, removeRoutine, selectProc, selectItem, showInTree,
   };
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }

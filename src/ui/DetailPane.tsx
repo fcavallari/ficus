@@ -319,16 +319,18 @@ const NOTE_DEBOUNCE_MS = 500;
 function Note({ vkey, fingerprint, saved, noteRef }: {
   vkey: string; fingerprint: string; saved: string; noteRef: RefObject<HTMLTextAreaElement | null>;
 }) {
-  const { registerNoteFlush, setNote } = useSession();
+  const { registerNoteFlush, setNote, savedNoteAfterFailure } = useSession();
   const [text, setText] = useState(saved);
   const textRef = useRef(saved);
   const savedRef = useRef(saved);
+  const edited = useRef(false);
   const pending = useRef<{ text: string } | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const discardRef = useRef<HTMLButtonElement>(null);
   // The latest saver, read when a save fires. The note never carries a status: setNote keeps whatever verdict is current
   // when the write runs (a click on Confirm may have come after the first keystroke, and its write may still be open).
-  const live = useRef({ setNote });
-  live.current = { setNote };
+  const live = useRef({ setNote, savedNoteAfterFailure });
+  live.current = { setNote, savedNoteAfterFailure };
   // The saved note changing from outside (another save) is not a local edit.
   useEffect(() => { savedRef.current = saved; }, [saved]);
 
@@ -336,7 +338,12 @@ function Note({ vkey, fingerprint, saved, noteRef }: {
     clearTimeout(timer.current);
     timer.current = undefined;
     const text = textRef.current;
-    if (text === (pending.current?.text ?? savedRef.current)) return;
+    const failed = live.current.savedNoteAfterFailure(vkey, fingerprint);
+    const changed = edited.current;
+    edited.current = false;
+    if (text === pending.current?.text) return;
+    // A deliberate return to the saved text clears this note's failure. Mounting or blurring it alone does not.
+    if (!pending.current && text === (failed ?? savedRef.current) && (failed === undefined || !changed)) return;
     const request = { text };
     pending.current = request;
     void live.current.setNote(vkey, text, fingerprint).then(committed => {
@@ -353,17 +360,33 @@ function Note({ vkey, fingerprint, saved, noteRef }: {
     return () => { unregister(); window.removeEventListener('pagehide', f); f(); };
   }, [registerNoteFlush]);
 
+  const edit = (value: string) => {
+    setText(value);
+    textRef.current = value;
+    edited.current = true;
+  };
+  const discard = () => {
+    const saved = savedNoteAfterFailure(vkey, fingerprint);
+    if (saved === undefined) return;
+    edit(saved);
+    flush.current();
+  };
+
   return (
-    <label className="note-label">Note
-      <textarea ref={noteRef} rows={3} value={text}
-        onChange={e => {
-          setText(e.target.value);
-          textRef.current = e.target.value;
-          clearTimeout(timer.current);
-          timer.current = setTimeout(flush.current, NOTE_DEBOUNCE_MS);
-        }}
-        onBlur={flush.current} />
-    </label>
+    <>
+      <label className="note-label">Note
+        <textarea ref={noteRef} rows={3} value={text}
+          onChange={e => {
+            edit(e.target.value);
+            clearTimeout(timer.current);
+            timer.current = setTimeout(flush.current, NOTE_DEBOUNCE_MS);
+          }}
+          onBlur={e => { if (!discardRef.current || e.relatedTarget !== discardRef.current) flush.current(); }} />
+      </label>
+      {savedNoteAfterFailure(vkey, fingerprint) !== undefined && (
+        <button ref={discardRef} className="link small" onClick={discard}>Discard failed note edit</button>
+      )}
+    </>
   );
 }
 

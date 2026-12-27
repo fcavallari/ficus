@@ -948,6 +948,7 @@ function renderTriage(cap: LoadedCapture, opts: { routineKeys?: Set<string> } = 
     const value = { capture: cap, active: cap.fingerprint, captures: new Map([[cap.fingerprint, cap]]), triage, verdicts,
       // What the report button on the overview reads.
       session: { id: 's', name: 'lab', created: 't', updated: 't' }, capRecs: [], allVerdicts: [], registerNoteFlush,
+      savedNoteAfterFailure: () => undefined,
       exportOpts: { includeEnv: false, redactArgs: false }, setExportOpts: vi.fn(),
       routineKeys, selected, selectedItem, toggleVerdict,
       selectProc: (id: string | null) => { setSelected(id); setSelectedItem(null); },
@@ -1364,6 +1365,58 @@ test('a successful verdict change does not clear an unsaved note on the same pro
   await user.click(screen.getByRole('button', { name: 'Save session' }));
   await waitFor(() => { expect(URL.createObjectURL).toHaveBeenCalledOnce(); });
   expect(await readBlob(vi.mocked(URL.createObjectURL).mock.calls[0]![0] as Blob)).toContain('unsaved note');
+});
+
+test.each(['revert', 'discard'] as const)('can %s a failed note edit and export the saved note', async action => {
+  const store = await openStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  await act(async () => { await ctx.setVerdict(id, 'confirmed', 'last saved note'); });
+  act(() => { ctx.selectProc(id); });
+  const note = () => screen.getByRole('textbox', { name: 'Note' });
+  const write = vi.spyOn(store, 'setVerdict').mockRejectedValue(new Error('disk full'));
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+  await act(async () => {
+    fireEvent.change(note(), { target: { value: 'failed draft' } });
+    fireEvent.blur(note());
+  });
+  expect(await screen.findByText(/Could not save the verdict.*disk full/)).toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Save session' }));
+  expect(await screen.findByText(/Export blocked.*unsaved/i)).toBeInTheDocument();
+  expect(URL.createObjectURL).not.toHaveBeenCalled();
+  if (action === 'discard') {
+    await act(async () => { ctx.selectProc(null); });
+    act(() => { ctx.selectProc(id); });
+    expect(note()).toHaveValue('last saved note');
+  }
+  write.mockClear();
+  if (action === 'revert') fireEvent.change(note(), { target: { value: 'last saved note' } });
+  else await user.click(screen.getByRole('button', { name: 'Discard failed note edit' }));
+  await user.click(screen.getByRole('button', { name: 'Save session' }));
+  await waitFor(() => { expect(URL.createObjectURL).toHaveBeenCalledOnce(); });
+  expect(note()).toHaveValue('last saved note');
+  expect(write).not.toHaveBeenCalled();
+  expect(await store.listVerdicts(sid)).toMatchObject([{ procKey: id, status: 'confirmed', note: 'last saved note' }]);
+  const exported = JSON.parse(await readBlob(vi.mocked(URL.createObjectURL).mock.calls[0]![0] as Blob));
+  expect(exported.verdicts).toMatchObject([{ procKey: id, status: 'confirmed', note: 'last saved note' }]);
+});
+
+test('discarding a failed note keeps export blocked by a failed verdict for the same process', async () => {
+  const store = await openStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  vi.spyOn(store, 'setVerdict').mockRejectedValue(new Error('disk full'));
+  await act(async () => {
+    await ctx.setVerdict(id, 'confirmed');
+    await ctx.setNote(id, 'failed draft', ctx.active!);
+    ctx.selectProc(id);
+  });
+  await user.click(screen.getByRole('button', { name: 'Discard failed note edit' }));
+  await waitFor(() => { expect(screen.queryByRole('button', { name: 'Discard failed note edit' })).not.toBeInTheDocument(); });
+  await expect(ctx.prepareExport(sid)(async () => undefined)).rejects.toThrow(/unsaved edits/);
 });
 
 test('export flushes a note still waiting for its debounce', async () => {
@@ -2114,7 +2167,7 @@ test('a parent cycle shows as a grey "unreachable (parent cycle)" group that lis
     const [selected, setSelected] = useState<string | null>(null);
     const triage = useMemo(() => applyRoutine(cap.analysis, cap.model, new Set()), []);
     const value = { capture: cap, active: 'cyc', captures: new Map(), triage, verdicts: new Map(), routineKeys: new Set(), selected, selectProc: setSelected,
-      focusId: null, focusNonce: 0, showInTree: vi.fn() } as unknown as SessionCtx;
+      focusId: null, focusNonce: 0, showInTree: vi.fn(), savedNoteAfterFailure: () => undefined } as unknown as SessionCtx;
     return <SessionContext.Provider value={value}><TreeView /></SessionContext.Provider>;
   }
   render(<Harness />);
