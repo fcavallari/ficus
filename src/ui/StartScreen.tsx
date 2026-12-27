@@ -139,9 +139,9 @@ export function StartScreen() {
         <section className="intro" aria-labelledby="home-h">
           <h1 id="home-h" className="home-title">Ficus</h1>
           <p className="tagline">Every root, not just the parent PID.</p>
-          <p className="lede">Reconstruct macOS process lineage from eslogger captures. Follow original parents, responsible
-            processes, XPC services and exec chains to discover where processes actually came from. Everything stays in
-            this browser; nothing is uploaded.</p>
+          <p className="lede">Reconstruct macOS process lineage from eslogger captures. Follow original parents, current
+            parents, responsible processes and exec chains to discover where processes actually came from. Everything
+            stays in this browser; nothing is uploaded.</p>
         </section>
         <div className="canopy"><Canopy /></div>
         <div className="limb" aria-hidden="true" />
