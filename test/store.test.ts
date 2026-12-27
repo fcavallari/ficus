@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto';
-import { beforeEach, expect, test } from 'vitest';
+import { beforeEach, expect, test, vi } from 'vitest';
 import type { Image } from '../src/model/types';
 import { latestImage } from '../src/model/util';
 import { applyRoutine, isRiskyRoutine, programKey } from '../src/session/routine';
@@ -63,6 +63,27 @@ test('routine add/list/remove', async () => {
   await store.removeRoutine(s.id, 'k');
   expect(await store.listRoutine(s.id)).toHaveLength(0);
 });
+
+test.each(['addition', 'removal'] as const)('a failed session timestamp write rolls back the routine mark %s', async change => {
+  const s = await store.createSession('lab');
+  const mark = { sessionId: s.id, programKey: 'k', label: 'l', added: 't' };
+  if (change === 'removal') await store.addRoutine(mark);
+  const before = await store.listSessions();
+  const put = IDBObjectStore.prototype.put;
+  const failTimestamp = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+    if (this.name === 'sessions') throw new Error('timestamp write failed');
+    return put.call(this, value, key);
+  });
+  try {
+    const write = change === 'addition' ? store.addRoutine(mark) : store.removeRoutine(s.id, mark.programKey);
+    await expect(write).rejects.toThrow('timestamp write failed');
+  } finally {
+    failTimestamp.mockRestore();
+  }
+  expect(await store.listSessions()).toEqual(before);
+  expect(await store.listRoutine(s.id)).toEqual(change === 'removal' ? [mark] : []);
+});
+
 test('routine hides matching programs and counts them', () => {
   const { m, a } = queued('synthetic-lab.jsonl');
   const bash = procByPid(m, 7004);

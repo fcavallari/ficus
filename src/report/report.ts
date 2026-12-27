@@ -35,6 +35,8 @@ export interface ReportLaunchItem { id: string; type: number | null; typeName: s
   executablePath: string | null; appPath: string | null; time: string;
   registeredBy: (ProcRef & { via: 'app' | 'instigator' | 'creator' }) | null }
 export type ReportFinding = Pick<Finding, 'ruleId' | 'severity' | 'title' | 'explanation' | 'mitre' | 'evidence' | 'trait'>;
+type ReportVerdict = Pick<Verdict, 'status' | 'note' | 'updated'> | null;
+export type ReportVerdictStatus = Status | 'mixed';
 export interface ReportRow {
   /** 1-based, across the whole report, in the order the Markdown prints rows. */
   n: number;
@@ -42,11 +44,13 @@ export interface ReportRow {
   name: string;
   /** Null only for a user-marked row. */
   severity: Severity | null;
-  /** The user's view; null when they never touched the row. */
-  verdict: { status: Status; note: string; updated: string } | null;
+  /** The user's review of this row's process or launch item. For a group, this is the representative's review. */
+  verdict: ReportVerdict;
   inFlaggedChain: boolean; reconBurst: boolean;
   /** How many identical processes this row stands for; 1 for a row of one process, a launch item or a user-marked process. */
   repeats: number;
+  /** Only for grouped rows. Includes the representative and any member with no review. */
+  members?: { procId: ProcId; verdict: ReportVerdict }[];
   hiddenAsRoutine: boolean; keptReason: string | null;
   findings: ReportFinding[];
   process?: { procId: string; pid: number; startTime: string | null; exitTime: string | null; images: ReportImage[];
@@ -67,7 +71,7 @@ export interface ReportCapture {
 export interface Report {
   format: typeof REPORT_FORMAT; version: 1; generated: string;
   session: { id: string; name: string }; redacted: boolean;
-  summary: { rows: number; bySeverity: Record<Severity, number>; byVerdict: Record<Status, number>;
+  summary: { rows: number; bySeverity: Record<Severity, number>; byVerdict: Record<ReportVerdictStatus, number>;
     hiddenAsRoutine: number; userMarked: number; capturesNotLoaded: number };
   captures: ReportCapture[];
 }
@@ -87,8 +91,14 @@ const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 const SEV_ORDER: Record<Severity, number> = { high: 0, med: 1, low: 2 };
 
 /** A verdict as the report shows it: null when nothing was set (unreviewed with no note counts as nothing). */
-const userView = (v: Verdict | undefined): ReportRow['verdict'] =>
+const userView = (v: Verdict | undefined): ReportVerdict =>
   v && (v.status !== 'unreviewed' || v.note !== '') ? { status: v.status, note: v.note, updated: v.updated } : null;
+
+/** The row counts once. A group is mixed if any member's status differs from the representative's. */
+export function rowVerdictStatus(row: ReportRow): ReportVerdictStatus {
+  const status = row.verdict?.status ?? 'unreviewed';
+  return row.members?.some(member => (member.verdict?.status ?? 'unreviewed') !== status) ? 'mixed' : status;
+}
 
 const ref = (m: CaptureModel, id: ProcId): ProcRef => ({ name: displayName(m, id), pid: m.processes.get(id)?.pid ?? -1 });
 
@@ -301,10 +311,11 @@ class CaptureRows {
     };
   }
 
-  queueRow(q: QueueItem, verdict: Verdict | undefined, hidden: boolean, kept: string | null): ReportRow {
+  queueRow(q: QueueItem, verdicts: ReadonlyMap<string, Verdict>, hidden: boolean, kept: string | null): ReportRow {
     return {
-      n: 0, key: q.key, kind: q.kind, name: itemName(this.cap, q), severity: q.severity, verdict: userView(verdict),
+      n: 0, key: q.key, kind: q.kind, name: itemName(this.cap, q), severity: q.severity, verdict: userView(verdicts.get(verdictKey(q))),
       inFlaggedChain: q.inFlaggedChain, reconBurst: q.reconBurst, repeats: Math.max(1, q.members.length), hiddenAsRoutine: hidden, keptReason: kept,
+      ...(q.members.length > 1 ? { members: q.members.map(procId => ({ procId, verdict: userView(verdicts.get(procId)) })) } : {}),
       findings: q.findings.map(f => this.finding(f, q.procId !== null ? this.m.processes.get(q.procId) : undefined)),
       ...(q.procId !== null ? { process: this.process(q.procId) } : {}),
       launchItems: this.launchItems(q.kind === 'persistence' ? [q.persistenceId] : q.findings.map(f => f.persistenceId)),
@@ -345,7 +356,7 @@ export function buildReport(input: ReportInput, opts: ReportOpts): Report {
       coverage: coverage(m).notes.map(({ id, level, title, detail, checks }) => ({ id, level, title, detail, checks })),
       contextOnly,
       rows: cap.analysis.queue.map(q =>
-        build.queueRow(q, verdicts.get(verdictKey(q)), !shown.has(q.key), routine.kept.get(q.key) ?? null)),
+        build.queueRow(q, verdicts, !shown.has(q.key), routine.kept.get(q.key) ?? null)),
       userMarked: stored.filter(v => !queued.has(v.procKey)).map(v => build.userMarkedRow(v)),
     };
   });
@@ -359,10 +370,10 @@ export function buildReport(input: ReportInput, opts: ReportOpts): Report {
 
   const all = captures.flatMap(c => c.rows ?? []);
   const bySeverity: Record<Severity, number> = { high: 0, med: 0, low: 0 };
-  const byVerdict: Record<Status, number> = { unreviewed: 0, confirmed: 0, benign: 0 };
+  const byVerdict: Report['summary']['byVerdict'] = { unreviewed: 0, confirmed: 0, benign: 0, mixed: 0 };
   for (const row of all) {
     bySeverity[row.severity!]++;
-    byVerdict[row.verdict?.status ?? 'unreviewed']++;
+    byVerdict[rowVerdictStatus(row)]++;
   }
   return {
     format: REPORT_FORMAT, version: 1, generated: opts.generated,

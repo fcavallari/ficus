@@ -92,6 +92,23 @@ test('coverage counts a program change without an exec, not a process that preda
   expect(note?.title.startsWith(`${changes} program change`)).toBe(true);
 });
 
+test('coverage warns when a capture has neither clone nor copyfile events', () => {
+  const kinds = { fork: 1, exec: 1, exit: 1, create: 1, rename: 1, unlink: 1, setextattr: 1,
+    btm_launch_item_add: 1, btm_launch_item_remove: 1, write: 1 };
+  const notes = (counts: Record<string, number>) => coverage({
+    processes: new Map(), tokenIndex: new Map(), persistence: [], stats: stats({ kinds: counts }),
+  }).notes;
+
+  expect(notes(kinds)).toEqual([expect.objectContaining({
+    id: 'none-clone-copyfile',
+    title: 'No clone or copyfile events',
+    level: 'warn',
+    checks: ['credential-store-copy', 'persistence-plist', 'dropped-then-executed', 'apple-masquerade', 'known-indicator'],
+  })]);
+  expect(notes({ ...kinds, clone: 1 })).toEqual([]);
+  expect(notes({ ...kinds, copyfile: 1 })).toEqual([]);
+});
+
 test('header notes name the new checks: reverse-shell needs fds, both new rules need command lines', () => {
   const p = (images: Image[]): Process => ({
     id: '1:1', pid: 1, ghost: false, images, forkParent: null, originalPpid: null, ppid: null, parentToken: null,

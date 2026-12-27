@@ -23,16 +23,16 @@ export async function detectLayout(blob: Blob): Promise<Layout> {
 }
 
 const enum C { OpenBrace = 0x7b, CloseBrace = 0x7d, OpenBracket = 0x5b, CloseBracket = 0x5d, Quote = 0x22,
-  Backslash = 0x5c, Comma = 0x2c, Newline = 0x0a, Return = 0x0d, Space = 0x20, Tab = 0x09 }
+  Backslash = 0x5c, Comma = 0x2c, Colon = 0x3a, Newline = 0x0a, Return = 0x0d, Space = 0x20, Tab = 0x09 }
+const whitespace = (ch: number): boolean => ch === C.Space || ch === C.Tab || ch === C.Newline || ch === C.Return;
 
 /**
  * Stream a Blob as its top-level JSON objects, whatever separates them: newlines, nothing, or the brackets and commas
  * of a JSON array. `complete` is false for an object cut short and for text that is not an object (reported line by
  * line), so the caller can count them as unreadable.
  *
- * The scanner tracks strings and their escapes, and the nesting of objects and arrays. A record cut short does not
- * swallow the rest of the file: a raw newline cannot occur inside a JSON string, so one ends the record, and a `{` at
- * the very start of a line inside a record starts a new one (pretty-printers indent nested objects).
+ * A raw newline ends an unfinished JSON string and its record, even after a backslash. A `{` at the start of a
+ * line can also restart a truncated record when an object value could not begin there within the current container.
  */
 export async function streamObjects(
   blob: Blob,
@@ -43,7 +43,8 @@ export async function streamObjects(
   const decoder = new TextDecoder('utf-8');
   const total = blob.size;
   let carry = '';           // the start of the record (or junk line) being read, from earlier chunks
-  let depth = 0;            // open objects and arrays of the record being read; 0 between records
+  const containers: C[] = [];   // open objects and arrays inside the current record
+  let previous = 0;         // last non-whitespace character outside a string, or its opening quote
   let junk = false;         // reading text between records that is not an object, up to the end of its line
   let inString = false;
   let escaped = false;
@@ -68,33 +69,45 @@ export async function streamObjects(
         }
         continue;
       }
-      if (depth === 0) {
-        if (ch === C.OpenBrace) { depth = 1; start = i; }
-        else if (ch !== C.Space && ch !== C.Tab && ch !== C.Newline && ch !== C.Return && ch !== C.Comma
+      if (containers.length === 0) {
+        if (ch === C.OpenBrace) { containers.push(ch); previous = ch; start = i; }
+        else if (!whitespace(ch) && ch !== C.Comma
           && ch !== C.OpenBracket && ch !== C.CloseBracket && ch !== 0xfeff) { junk = true; start = i; }
         continue;
       }
       if (inString) {
-        if (escaped) escaped = false;
+        if (ch === C.Newline) {
+          onRecord(take(i), false);
+          inString = false;
+          escaped = false;
+          containers.length = 0;
+        } else if (escaped) escaped = false;
         else if (ch === C.Backslash) escaped = true;
         else if (ch === C.Quote) inString = false;
-        else if (ch === C.Newline) {   // a raw newline: this record was cut inside a string
-          onRecord(take(i), false);
-          inString = false; depth = 0;
-        }
         continue;
       }
+      if (whitespace(ch)) continue;
       if (ch === C.Quote) inString = true;
       else if (ch === C.OpenBrace || ch === C.OpenBracket) {
-        if (ch === C.OpenBrace && atLineStart) {   // a new record: the one being read was cut short
-          onRecord(take(i), false);
-          depth = 1; start = i;
-        } else depth++;
+        if (ch === C.OpenBrace && atLineStart) {
+          const parent = containers[containers.length - 1];
+          const expectsValue = parent === C.OpenBracket
+            ? previous === C.OpenBracket || previous === C.Comma
+            : previous === C.Colon;
+          if (!expectsValue) {
+            onRecord(take(i), false);
+            containers.length = 0;
+            start = i;
+          }
+        }
+        containers.push(ch);
       } else if (ch === C.CloseBrace || ch === C.CloseBracket) {
-        if (--depth === 0) onRecord(take(i + 1), true);
+        containers.pop();
+        if (containers.length === 0) onRecord(take(i + 1), true);
       }
+      previous = ch;
     }
-    if (depth > 0 || junk) carry += text.slice(start);
+    if (containers.length > 0 || junk) carry += text.slice(start);
   };
 
   for (let off = 0; off < total; off += chunkSize) {

@@ -10,6 +10,7 @@ Command lines are complete and may contain secrets.
 ## Captures
 
 - \`synthetic-lab.jsonl\`: 111 events, 46 processes, 2026-03-14T10:00:01.000100000Z to 2026-03-14T10:05:00.300210770Z, eslogger schema v11.
+  - **Cannot see:** No clone or copyfile events. This capture has none, so it cannot show file copies made through APFS cloning or the copyfile call. Either none happened while it ran, or eslogger was not subscribed to clone or copyfile; the file cannot say which.
   - No unlink events. This capture has none, so it cannot show files deleted. Either none happened while it ran, or eslogger was not subscribed to unlink; the file cannot say which.
   - No setextattr events. This capture has none, so it cannot show extended attributes set on files. Either none happened while it ran, or eslogger was not subscribed to setextattr; the file cannot say which.
   - No btm\\_launch\\_item\\_remove events. This capture has none, so it cannot show launch items removed. Either none happened while it ran, or eslogger was not subscribed to btm\\_launch\\_item\\_remove; the file cannot say which.

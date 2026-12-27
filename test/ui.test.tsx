@@ -508,11 +508,11 @@ test('persist() is requested once, when the first session is created', async () 
   render(<App />);
   expect(await screen.findByText(/Storage: persistent/)).toBeInTheDocument();
   await newSession('first');
-  await screen.findByText(CMD);
+  await screen.findByRole('heading', { level: 1, name: 'first' });
   expect(persist).toHaveBeenCalledTimes(1);
   await user.click(screen.getByRole('button', { name: /sessions/i }));
   await newSession('second');
-  await screen.findByText(CMD);
+  await screen.findByRole('heading', { level: 1, name: 'second' });
   expect(persist).toHaveBeenCalledTimes(1);
 });
 
@@ -836,6 +836,59 @@ test('a note saved while a verdict write is still held keeps the verdict, and th
   expect(writes).toEqual(['confirmed:', 'confirmed:dropper']);   // in order: the older write cannot land last
   expect(ctx.verdicts.get(id)).toMatchObject({ status: 'confirmed', note: 'dropper' });
 }, 60_000);
+
+test('reopening a session with queued verdicts keeps the newest edit in the store', async () => {
+  const { store, real, release, writes } = await heldStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  const fp = ctx.active!;
+  let first!: Promise<void>;
+  let note!: Promise<void>;
+  act(() => {
+    first = ctx.setVerdict(id, 'confirmed');
+    note = ctx.setNote(id, 'reviewed the command line', fp);
+  });
+  act(() => { ctx.closeSession(); });
+  await act(async () => { await ctx.openSession(sid); });
+  await drop('synthetic-lab.jsonl');
+
+  let newest!: Promise<void>;
+  await act(async () => { newest = ctx.setVerdict(id, 'benign'); });
+  // Let any write that bypassed the gate reach IndexedDB before releasing the older writes.
+  await real.listVerdicts(sid, fp);
+  await act(async () => {
+    release();
+    await Promise.all([first, note, newest]);
+  });
+
+  const expected = { status: 'benign', note: 'reviewed the command line' };
+  expect(await real.listVerdicts(sid, fp)).toMatchObject([expected]);
+  expect(writes).toEqual(['confirmed:', 'confirmed:reviewed the command line', 'benign:reviewed the command line']);
+  expect(ctx.verdicts.get(id)).toMatchObject(expected);
+});
+
+test('a session cannot reopen while deletion waits for its verdict writes', async () => {
+  const { store, real, release } = await heldStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  let verdict!: Promise<void>;
+  let deletion!: Promise<void>;
+  act(() => {
+    verdict = ctx.setVerdict(firstProc(), 'confirmed');
+    ctx.closeSession();
+    deletion = ctx.deleteSession(sid);
+  });
+  await act(async () => { await ctx.openSession(sid); });
+  expect(ctx.session).toBeNull();
+
+  await act(async () => {
+    release();
+    await Promise.all([verdict, deletion]);
+  });
+  expect(await real.listSessions()).toEqual([]);
+  expect(await real.listVerdicts(sid)).toEqual([]);
+});
 
 test('pressing a verdict twice while its first write is held toggles back, whatever is rendered', async () => {
   const { store, real, release } = await heldStore();
@@ -2088,6 +2141,41 @@ test('a saved copy older than this browser’s changes is offered with a warning
   render(<App />);
   await user.click(await screen.findByRole('button', { name: 'lab' }));
   expect(await screen.findByText(/This browser has changes made after the file was saved; they would be lost/)).toBeInTheDocument();
+});
+
+test.each(['addition', 'removal'] as const)('reimport warns when a routine mark %s is newer than the backup', async change => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    const store = await openStore();
+    const s = await store.createSession('lab');
+    const mark = { sessionId: s.id, programKey: '-|-|/bin/ls', label: 'ls', added: s.created };
+    if (change === 'removal') await store.addRoutine(mark);
+
+    const saved = new Date('2026-01-01T00:00:01Z');
+    const copy = await exportSession(store, s.id, { includeEnv: false });
+    const dir = fakeFolder('cases', { [saveFileName(s)]: { text: JSON.stringify(copy), lastModified: saved.getTime() } });
+    folderBrowser(dir);
+    folderMemory.dir = dir;
+    render(<App store={store} />);
+    const open = await screen.findByRole('button', { name: 'lab' });
+
+    // The home page already has its session list when another tab makes the edit.
+    const editor = await openStore();
+    const edited = new Date('2026-01-01T00:00:02Z');
+    vi.setSystemTime(edited);
+    if (change === 'addition') await editor.addRoutine({ ...mark, added: edited.toISOString() });
+    else await editor.removeRoutine(s.id, mark.programKey);
+
+    await user.click(open);
+    const offer = await screen.findByRole('region', { name: 'Saved copy of lab' });
+    expect(offer).toHaveTextContent('This browser has changes made after the file was saved; they would be lost.');
+    await user.click(within(offer).getByRole('button', { name: 'Reimport and open' }));
+    await screen.findByRole('heading', { level: 1, name: 'lab' });
+    expect(await store.listRoutine(s.id)).toEqual(copy.routine);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test('a saved copy that matches this browser opens the session without asking', async () => {

@@ -9,12 +9,8 @@ import { StoreErrorBanner } from './StoreErrorBanner';
 import { TreeView } from './TreeView';
 import { TriageView } from './TriageView';
 import { useSession, type View } from './session-context';
-import { captureInfo, checkTitles, coverage, foldByRow } from './triage-model';
+import { CAPTURE_COMMAND, captureInfo, checkTitles, coverage, foldByRow } from './triage-model';
 import { ReportButton, ReportStatus, useReportExport } from './ReportButton';
-
-// The command the capture screen tells the user to run: the events the rules and the tree need.
-const CAPTURE_CMD =
-  'sudo eslogger fork exec exit create rename unlink setextattr clone copyfile btm_launch_item_add btm_launch_item_remove > capture.jsonl';
 
 const TABS: { id: View; label: string }[] = [
   { id: 'triage', label: 'Triage' },
@@ -34,7 +30,7 @@ export function GuideLink() {
 export function CommandBlock() {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
-    try { await navigator.clipboard.writeText(CAPTURE_CMD); setCopied(true); setTimeout(() => { setCopied(false); }, 1500); }
+    try { await navigator.clipboard.writeText(CAPTURE_COMMAND); setCopied(true); setTimeout(() => { setCopied(false); }, 1500); }
     catch { /* clipboard unavailable (e.g. file://): the command is selectable */ }
   };
   return (
@@ -43,7 +39,7 @@ export function CommandBlock() {
         <span>Terminal, on the Mac you are investigating</span>
         <button className="copy" onClick={() => { void copy(); }} aria-live="polite">{copied ? 'Copied' : 'Copy'}</button>
       </div>
-      <pre><code>{CAPTURE_CMD}</code></pre>
+      <pre><code>{CAPTURE_COMMAND}</code></pre>
     </div>
   );
 }
@@ -72,8 +68,7 @@ function FilePicker({ label, primary }: { label: string; primary?: boolean }) {
     const pick = async () => {
       setError(null);
       try {
-        const picked = await pickCaptureFiles();
-        if (picked.length > 0) await c.loadFiles(picked.map(p => p.file), picked.map(p => p.handle));
+        await c.loadFilesFrom(pickCaptureFiles);
       } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     };
     return (
@@ -261,7 +256,7 @@ function Coverage() {
               </li>
             ))}
           </ul>
-        ) : <p className="small">Every event type the capture command asks for is present, and every line was read.</p>}
+        ) : <p className="small">The capture contains events in every recommended category, and every record was read.</p>}
         <p className="muted small">
           A capture holds only the event types eslogger was asked for, and only while it ran. Nothing here can show that
           an event did not happen: an empty timeline or a quiet process is the absence of a record, not proof of innocence.
@@ -282,7 +277,8 @@ function SampleNote() {
   if (!sample) return null;
   const load = async () => {
     setError(null);
-    try { await c.loadFiles([await sampleFile(sample)]); } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    try { await c.loadFilesFrom(async () => [{ file: await sampleFile(sample), handle: null }]); }
+    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
   };
   return (
     <aside className="sample-note" aria-label={`About the ${sample.title} sample`}>
@@ -333,7 +329,7 @@ export function SessionScreen() {
     if (!takesCaptures) return;
     if (!handlesSupported()) { void c.loadFiles([...e.dataTransfer.files]); return; }
     // The items are readable only during this event: sourcedFromDrop takes them before its first await.
-    void sourcedFromDrop(e.dataTransfer).then(list => c.loadFiles(list.map(x => x.file), list.map(x => x.handle)));
+    void c.loadFilesFrom(() => sourcedFromDrop(e.dataTransfer));
   };
 
   return (

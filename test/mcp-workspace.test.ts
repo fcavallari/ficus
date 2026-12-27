@@ -1,13 +1,15 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { beforeEach, expect, test } from 'vitest';
+import { beforeEach, expect, test, vi } from 'vitest';
 import { loadCapture } from '../src/ingest/load';
 import { CaptureRefused, ficusPaths, type FicusPaths } from '../src/mcp/home';
 import { displayName } from '../src/model/relations';
 import { PAGE_SIZE, UnknownRow, Workspace } from '../src/mcp/workspace';
 import { buildReport } from '../src/report/report';
 import { fixture } from './fixtures';
+import { children, world } from './group-fixture';
+import { GEN, input, lab } from './report-fixture';
 
 const PASSWORD = 'labpass-not-real';
 const N = 'lab.cleaned.jsonl';
@@ -68,6 +70,18 @@ test('nothing the agent sees by default holds the dscl password', async () => {
   const rows = await Promise.all(view.rows.map(r => ws.row(N, r.key)));
   const text = JSON.stringify(view) + JSON.stringify(rows) + JSON.stringify(await ws.report(N, true));
   expect(text).not.toContain(PASSWORD);
+});
+
+test('a grouped tool row keeps its repeat count and process details without the exported member reviews', async () => {
+  const cap = lab('fp', world(children(3)));
+  const report = buildReport(input({ loaded: new Map([['fp', cap]]) }), { redactArgs: true, generated: GEN });
+  const grouped = report.captures[0]!.rows!.find(row => row.repeats === 3)!;
+  vi.spyOn(ws, 'report').mockResolvedValue(report);
+
+  const row = await ws.row(N, grouped.key);
+  expect(row).toMatchObject({ repeats: 3, process: { procId: '200:1' } });
+  expect(row).not.toHaveProperty('members');
+  expect(grouped.members).toHaveLength(3);
 });
 
 // Not one string: every argument after argv[0], of every process in the synthetic lab, that is not also a value the

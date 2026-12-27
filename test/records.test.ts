@@ -45,6 +45,17 @@ test('a JSON array of objects gives its elements', async () => {
   }
 });
 
+test('unindented nested objects stay inside their array record across chunk boundaries', async () => {
+  const text = '[\n{\n"nested":\n{"a":1},\n"list":[\n{"b":2},\n{"c":3}\n]\n},\n{"d":4}\n]';
+  for (const size of [1, 3, 7, 4 << 20]) {
+    const out = await objects(text, size);
+    expect(out.map(([record, complete]) => [JSON.parse(record), complete]), `chunk ${size}`).toEqual([
+      [{ nested: { a: 1 }, list: [{ b: 2 }, { c: 3 }] }, true],
+      [{ d: 4 }, true],
+    ]);
+  }
+});
+
 test('multi-byte UTF-8 split across chunks', async () => {
   expect(await objects('{\n  "s": "é—x"\n}', 1)).toEqual([['{\n  "s": "é—x"\n}', true]]);
 });
@@ -59,6 +70,15 @@ test('a string broken by a raw newline ends its record; the rest of the file sti
   const out = await objects(text);
   expect(out.at(-1)).toEqual(['{\n  "c": 2\n}', true]);
   expect(out.slice(0, -1).every(([, c]) => !c)).toBe(true);
+});
+
+test('a backslash before a raw newline does not swallow the next record', async () => {
+  const cut = '{\n  "a": "cut\\';
+  const next = JSON.stringify({ b: 'quote " and slash \\' }, null, 2);
+  const text = cut + '\n' + next;
+  for (const size of [1, 3, cut.length, 4 << 20]) {
+    expect(await objects(text, size), `chunk ${size}`).toEqual([[cut, false], [next, true]]);
+  }
 });
 
 test('a last record cut by the end of the file is reported, not complete', async () => {
@@ -105,9 +125,13 @@ test('Mac Monitor JSONL and pretty exports load like the eslogger capture they e
   expect(base.model.stats.layout).toBeUndefined();
 });
 
-test('a JSON array export loads too', async () => {
-  const c = await loadCapture(new Blob([JSON.stringify(lab.map(l => JSON.parse(l)), null, 2)]));
-  expect(c.model.stats.events).toBe(111);
+test('JSON array exports load with or without indentation', async () => {
+  const text = JSON.stringify(lab.map(l => JSON.parse(l)), null, 2);
+  for (const json of [text, text.replace(/^ +/gm, '')]) {
+    const c = await loadCapture(new Blob([json]));
+    expect(c.model.stats.events).toBe(111);
+    expect(c.model.stats.badLines).toBe(0);
+  }
 });
 
 test('a pretty capture is identified by its first 200 records: a change in record 200 shows, one in 201 does not', async () => {

@@ -36,7 +36,7 @@ export function StartScreen() {
   /** The session being looked up in the save folder before it opens. */
   const [checking, setChecking] = useState<string | null>(null);
   /** A saved copy that differs from what this browser holds, offered for reimport in its session's row. */
-  const [offer, setOffer] = useState<{ id: string; folder: string; copy: SavedCopy; diff: ExportDiff } | null>(null);
+  const [offer, setOffer] = useState<{ session: Session; folder: string; copy: SavedCopy; diff: ExportDiff } | null>(null);
   const [offerError, setOfferError] = useState<string | null>(null);
   /** The bundled sample being opened, so its card cannot be pressed twice. */
   const [opening, setOpening] = useState<string | null>(null);
@@ -53,8 +53,7 @@ export function StartScreen() {
       const name = sampleSessionName(sample);
       const session = c.sessions.find(x => x.name === name) ?? await c.createSession(name);
       if (!session) return;   // the banner explains
-      await c.openSession(session.id);
-      await c.loadFiles([await sampleFile(sample)]);
+      await c.openSession(session.id, async () => [{ file: await sampleFile(sample), handle: null }]);
     } catch (e) {
       setSampleError(`Could not open ${sample.title}: ${e instanceof Error ? e.message : String(e)}`);
     } finally { setOpening(null); }
@@ -77,9 +76,13 @@ export function StartScreen() {
             const [caps, vs, rs] = await Promise.all([c.store.listCaptures(s.id), c.store.listVerdicts(s.id), c.store.listRoutine(s.id)]);
             const diff = diffExport(copy.data, caps, vs, rs);
             if (!diff.same) {
-              setOfferError(null);
-              setOffer({ id: s.id, folder: dir.name, copy, diff });
-              return;
+              // The home list can be older than the edits we just read, for example after a change in another tab.
+              const session = (await c.store.listSessions()).find(current => current.id === s.id);
+              if (session) {
+                setOfferError(null);
+                setOffer({ session, folder: dir.name, copy, diff });
+                return;
+              }
             }
           }
         }
@@ -136,9 +139,9 @@ export function StartScreen() {
         <section className="intro" aria-labelledby="home-h">
           <h1 id="home-h" className="home-title">Ficus</h1>
           <p className="tagline">Every root, not just the parent PID.</p>
-          <p className="lede">Reconstruct macOS process lineage from eslogger captures. Follow original parents, responsible
-            processes, XPC services and exec chains to discover where processes actually came from. Everything stays in
-            this browser; nothing is uploaded.</p>
+          <p className="lede">Reconstruct macOS process lineage from eslogger captures. Follow original parents, current
+            parents, responsible processes and exec chains to discover where processes actually came from. Everything
+            stays in this browser; nothing is uploaded.</p>
         </section>
         <div className="canopy"><Canopy /></div>
         <div className="limb" aria-hidden="true" />
@@ -176,9 +179,9 @@ export function StartScreen() {
             )}
             <ul className="sessions" aria-label="Sessions">
               {c.sessions.map(s => (
-                <li key={s.id} className={renaming === s.id || offer?.id === s.id ? 'node editing' : 'node srow'}>
-                  {offer?.id === s.id ? (
-                    <ReimportOffer session={s} folder={offer.folder} copy={offer.copy} diff={offer.diff} error={offerError}
+                <li key={s.id} className={renaming === s.id || offer?.session.id === s.id ? 'node editing' : 'node srow'}>
+                  {offer?.session.id === s.id ? (
+                    <ReimportOffer session={offer.session} folder={offer.folder} copy={offer.copy} diff={offer.diff} error={offerError}
                       onReimport={() => { void reimport(s.id, offer.copy); }}
                       onOpen={() => { setOffer(null); void c.openSession(s.id); }}
                       onCancel={() => { setOffer(null); }} />
