@@ -1608,6 +1608,7 @@ test.each([
       await write;
     });
     expect(screen.getByText(/Export blocked.*unsaved/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Download JSON report' })).not.toBeInTheDocument();
     expect(URL.createObjectURL).not.toHaveBeenCalled();
   } finally { vi.useRealTimers(); }
 });
@@ -1625,6 +1626,7 @@ test.each([
   await user.click(screen.getByRole('button', { name: button }));
   expect(URL.createObjectURL).not.toHaveBeenCalled();
   await act(async () => { release(); await write; });
+  if (button === 'Report for security') await downloadReportFiles();
   await waitFor(() => { expect(URL.createObjectURL).toHaveBeenCalledTimes(files); });
   const blobs = vi.mocked(URL.createObjectURL).mock.calls.map(([blob]) => blob as Blob);
   for (const blob of blobs) expect(await readBlob(blob)).toContain('reviewed while saving');
@@ -1755,7 +1757,7 @@ test('export flushes a note still waiting for its debounce', async () => {
     fireEvent.change(screen.getByLabelText('Note'), { target: { value: 'still typing when export clicked' } });
     fireEvent.click(screen.getByRole('button', { name: 'Report for security' }));
   });
-  await waitFor(() => { expect(URL.createObjectURL).toHaveBeenCalledTimes(2); });
+  await downloadReportFiles();
   for (const [blob] of vi.mocked(URL.createObjectURL).mock.calls) {
     expect(await readBlob(blob as Blob)).toContain('still typing when export clicked');
   }
@@ -1784,6 +1786,7 @@ test('Save session and Report for security wait for a pending routine mark', asy
   expect(URL.createObjectURL).not.toHaveBeenCalled();
   await act(async () => { release(); expect(await marking).toBe(true); });
 
+  await downloadReportFiles();
   await waitFor(() => { expect(URL.createObjectURL).toHaveBeenCalledTimes(3); });
   const blobs = vi.mocked(URL.createObjectURL).mock.calls.map(([blob]) => blob as Blob);
   const json = await Promise.all(blobs.filter(blob => blob.type === 'application/json').map(async blob => JSON.parse(await readBlob(blob))));
@@ -3716,28 +3719,38 @@ test('nearby: a picked anchor can be reset to the default event, and the button 
 
 // --- Report for security ------------------------------------------------------------------------------------------
 
-/** Clicks `name` and returns the downloads it started: file name and content, in order. */
-async function downloads(name: string | RegExp, count: number): Promise<{ name: string; text: string }[]> {
+async function downloadReportFiles() {
+  await user.click(await screen.findByRole('button', { name: 'Download Markdown report' }));
+  await user.click(screen.getByRole('button', { name: 'Download JSON report' }));
+}
+
+/** Prepares a report, then downloads each format through its own user click. */
+async function reportDownloads(): Promise<{ name: string; text: string }[]> {
   const clicked: string[] = [];
   vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { clicked.push(this.download); });
   const before = vi.mocked(URL.createObjectURL).mock.calls.length;
-  await user.click(screen.getByRole('button', { name }));
-  await waitFor(() => { expect(clicked).toHaveLength(count); });
+  await user.click(screen.getByRole('button', { name: 'Report for security' }));
+  const markdown = await screen.findByRole('button', { name: 'Download Markdown report' });
+  expect(clicked).toHaveLength(0);
+  await user.click(markdown);
+  expect(clicked).toHaveLength(1);
+  await user.click(screen.getByRole('button', { name: 'Download JSON report' }));
+  expect(clicked).toHaveLength(2);
   const blobs = vi.mocked(URL.createObjectURL).mock.calls.slice(before).map(c => c[0] as Blob);
   return Promise.all(clicked.map(async (n, i) => ({ name: n, text: await readBlob(blobs[i]!) })));
 }
 
-test('Report for security downloads a Markdown and a JSON report', async () => {
+test('Report for security prepares Markdown and JSON for separate downloads', async () => {
   render(<App />);
   await newSession('lab');
   await user.upload(await screen.findByLabelText(/capture files/i), dropped('synthetic-lab-2.jsonl'));
   await headerShows('111 events');
-  const got = await downloads('Report for security', 2);
+  const got = await reportDownloads();
   expect(got[0]!.name).toMatch(/^lab\.[0-9a-f]{8}\.ficus-report\.md$/);
   expect(got[1]!.name).toMatch(/^lab\.[0-9a-f]{8}\.ficus-report\.json$/);
   expect(got[0]!.text.startsWith('# Ficus report: lab')).toBe(true);
   expect((JSON.parse(got[1]!.text) as { format: string }).format).toBe('ficus-report');
-  expect(await screen.findByText(/^Downloaded lab\..*\.ficus-report\.md and /)).toBeInTheDocument();
+  expect(screen.getByText(/^Report ready\./)).toBeInTheDocument();
 });
 
 test('the overview offers the report with the redaction choice', async () => {
@@ -3746,12 +3759,19 @@ test('the overview offers the report with the redaction choice', async () => {
   await user.upload(await screen.findByLabelText(/capture files/i), dropped('synthetic-lab-2.jsonl'));
   await headerShows('111 events');
   expect(screen.getByRole('button', { name: 'Report flagged processes for security' })).toBeInTheDocument();
-  expect(screen.getByText('Writes a Markdown file to read and a JSON file for security tools, with every flagged row, reviewed or not.')).toBeInTheDocument();
+  expect(screen.getByText('Prepares Markdown and JSON downloads with every flagged row, reviewed or not.')).toBeInTheDocument();
   expect(screen.getByText(/Your notes are included as written\./)).toBeInTheDocument();
   expect(screen.getByText(/Command lines can hold secrets such as passwords\./)).toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Report for security' }));
+  expect(await screen.findByRole('button', { name: 'Download JSON report' })).toBeInTheDocument();
   await user.click(screen.getByRole('checkbox', { name: 'Redact command-line arguments' }));
   expect(screen.queryByText(/Command lines can hold secrets such as passwords\./)).not.toBeInTheDocument();
   expect(screen.getByText('Save session redacts command-line arguments.')).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Download JSON report' })).not.toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Report flagged processes for security' }));
+  expect(await screen.findByRole('button', { name: 'Download JSON report' })).toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Report for security' }));
+  expect(await screen.findByRole('button', { name: 'Download JSON report' })).toBeInTheDocument();
 });
 
 test('the overview warns about a capture that is not loaded', async () => {
@@ -3776,7 +3796,7 @@ test('header button works when the active capture is not loaded', async () => {
   await user.upload(await screen.findByLabelText(/capture files/i), dropped('synthetic-lab-2.jsonl'));
   await headerShows('111 events');
   await user.selectOptions(screen.getByLabelText(/capture/i, { selector: 'select' }), 'other-fp');
-  const got = await downloads('Report for security', 2);
+  const got = await reportDownloads();
   const json = JSON.parse(got[1]!.text) as { summary: { capturesNotLoaded: number; rows: number } };
   expect(json.summary.capturesNotLoaded).toBe(1);
   expect(json.summary.rows).toBeGreaterThan(0);

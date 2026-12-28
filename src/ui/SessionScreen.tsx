@@ -11,7 +11,7 @@ import { TreeView } from './TreeView';
 import { TriageView } from './TriageView';
 import { useSession, type View } from './session-context';
 import { CAPTURE_COMMAND, captureInfo, checkTitles, coverage, foldByRow } from './triage-model';
-import { ReportButton, ReportStatus, useReportExport } from './ReportButton';
+import { ReportButton, ReportExportContext, ReportStatus, useReportExport } from './ReportButton';
 
 const TABS: { id: View; label: string }[] = [
   { id: 'triage', label: 'Triage' },
@@ -434,7 +434,9 @@ export function SessionScreen() {
         </div>
 
         <section role="tabpanel" id="view-panel" aria-labelledby={`tab-${c.view}`} className={`tabpanel${c.view !== 'confirmed' && !bigDrop ? ' panes' : ''}`}>
-          {c.view === 'confirmed' ? <ConfirmedTab /> : bigDrop ? <DropZone over={over} /> : c.view === 'triage' ? <TriageView /> : c.view === 'timeline' ? <TimelineView /> : <TreeView />}
+          <ReportExportContext.Provider value={report}>
+            {c.view === 'confirmed' ? <ConfirmedTab /> : bigDrop ? <DropZone over={over} /> : c.view === 'triage' ? <TriageView /> : c.view === 'timeline' ? <TimelineView /> : <TreeView />}
+          </ReportExportContext.Provider>
         </section>
       </main>
     </div>
