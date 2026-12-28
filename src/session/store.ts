@@ -2,6 +2,7 @@ import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type { Severity } from '../rules/rules';
 
 export type Status = 'unreviewed' | 'confirmed' | 'benign';
+export type VerdictEdit = 'status' | 'note' | 'both';
 export interface Session { id: string; name: string; created: string; updated: string }
 export interface CaptureRec { sessionId: string; fingerprint: string; fileName: string; size: number;
   events: number; processes: number; flagged: number; added: string; contentHash?: string }
@@ -27,9 +28,9 @@ export interface Store {
   /** Same (session, fingerprint) → 'updated': size and counts are refreshed, `added` is kept. */
   upsertCapture(rec: CaptureRec): Promise<'added' | 'updated'>;
   listCaptures(sessionId: string): Promise<CaptureRec[]>;
-  setVerdict(v: Verdict, signal?: AbortSignal): Promise<void>;
-  /** Commits one session's verdicts and updated time together. */
-  setVerdicts(verdicts: readonly Verdict[], signal?: AbortSignal): Promise<void>;
+  setVerdict(v: Verdict, signal?: AbortSignal, field?: VerdictEdit): Promise<Verdict>;
+  /** Merges edited fields and advances the session revision in one transaction. Returns the committed rows. */
+  setVerdicts(verdicts: readonly Verdict[], signal?: AbortSignal, field?: VerdictEdit): Promise<Verdict[]>;
   listVerdicts(sessionId: string, fingerprint?: string): Promise<Verdict[]>;
   /** Writes the mark and bumps its session's updated time in one transaction. */
   addRoutine(r: RoutineRec, signal?: AbortSignal): Promise<void>;
@@ -136,9 +137,9 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
     }
   };
 
-  const setVerdicts = async (verdicts: readonly Verdict[], signal?: AbortSignal): Promise<void> => {
+  const setVerdicts = async (verdicts: readonly Verdict[], signal?: AbortSignal, field: VerdictEdit = 'both'): Promise<Verdict[]> => {
     const first = verdicts[0];
-    if (!first) return;
+    if (!first) return [];
     if (verdicts.some(v => v.sessionId !== first.sessionId)) throw new Error('verdicts must belong to the same session');
     const db = await conn();
     signal?.throwIfAborted();
@@ -153,9 +154,18 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
     try {
       const session = await sessions.get(first.sessionId);
       if (!session) throw new Error(`no such session: ${first.sessionId}`);
-      for (const verdict of verdicts) pending.push(rows.put(verdict));
+      const committed = field === 'both' ? [...verdicts] : await Promise.all(verdicts.map(async verdict => {
+        const old = await rows.get([verdict.sessionId, verdict.fingerprint, verdict.procKey]);
+        return {
+          ...verdict,
+          status: field === 'status' ? verdict.status : old?.status ?? 'unreviewed',
+          note: field === 'note' ? verdict.note : old?.note ?? '',
+        } satisfies Verdict;
+      }));
+      for (const verdict of committed) pending.push(rows.put(verdict));
       pending.push(sessions.put({ ...session, updated: nextUpdated(session.updated) }));
       await Promise.all(pending);
+      return committed;
     } catch (e) {
       abort();
       await Promise.allSettled(pending);
@@ -226,7 +236,7 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
       return prev ? 'updated' : 'added';
     },
     listCaptures: async sessionId => (await conn()).getAll('captures', prefixRange(sessionId)),
-    setVerdict: (v, signal) => setVerdicts([v], signal),
+    setVerdict: async (v, signal, field) => (await setVerdicts([v], signal, field))[0]!,
     setVerdicts,
     listVerdicts: async (sessionId, fingerprint) =>
       (await conn()).getAll('verdicts', fingerprint === undefined ? prefixRange(sessionId) : prefixRange(sessionId, fingerprint)),

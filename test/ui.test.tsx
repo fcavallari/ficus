@@ -27,7 +27,7 @@ import { analyze } from '../src/rules/engine';
 import { procByPid, queued } from './helpers';
 import { apple, capture, img as synthImg, persistenceItem, proc } from './synth';
 import { StoreErrorBanner } from '../src/ui/StoreErrorBanner';
-import { openStore, type CaptureRec, type Status, type Store, type Verdict } from '../src/session/store';
+import { openStore, type CaptureRec, type Status, type Store, type Verdict, type VerdictEdit } from '../src/session/store';
 import { fixture, type FixtureName } from './fixtures';
 import { exportSession, saveFileName } from '../src/session/export';
 import type { DirHandle } from '../src/session/folder';
@@ -807,10 +807,11 @@ async function heldStore(): Promise<{ store: Store; real: Store; release(): void
   let n = 0;
   const store = new Proxy(real, {
     get: (t, k: string) => (k === 'setVerdict'
-      ? async (v: Verdict) => {
+      ? async (v: Verdict, signal?: AbortSignal, field?: VerdictEdit) => {
         if (n++ === 0) await gate;
-        writes.push(`${v.status}:${v.note}`);
-        return t.setVerdict(v);
+        const committed = await t.setVerdict(v, signal, field);
+        writes.push(`${committed.status}:${committed.note}`);
+        return committed;
       }
       : t[k as keyof Store]),
   });
@@ -836,6 +837,36 @@ test('a note saved while a verdict write is still held keeps the verdict, and th
   expect(writes).toEqual(['confirmed:', 'confirmed:dropper']);   // in order: the older write cannot land last
   expect(ctx.verdicts.get(id)).toMatchObject({ status: 'confirmed', note: 'dropper' });
 }, 60_000);
+
+test.each(['verdict', 'note'] as const)('a stale tab can edit the %s without overwriting the other tab’s change', async field => {
+  const store = await openStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  await act(async () => { await ctx.setVerdict(id, 'benign', 'original note'); });
+  act(() => { ctx.selectProc(id); });
+
+  const otherTab = await openStore();
+  const [original] = await otherTab.listVerdicts(sid);
+  await act(async () => {
+    if (field === 'verdict') {
+      await otherTab.setVerdict({ ...original!, note: 'newer note' });
+      await ctx.toggleVerdict(id, 'confirmed');
+    } else {
+      await otherTab.setVerdict({ ...original!, status: 'confirmed' });
+      await ctx.setNote(id, 'newer note', ctx.active!);
+    }
+  });
+
+  const expected = { status: 'confirmed', note: 'newer note' };
+  if (field === 'verdict') {
+    const note = screen.getByRole('textbox', { name: 'Note' });
+    expect(note).toHaveValue('newer note');
+    await act(async () => { fireEvent.blur(note); });
+  }
+  expect(await store.listVerdicts(sid)).toMatchObject([expected]);
+  expect(ctx.verdicts.get(id)).toMatchObject(expected);
+});
 
 test('reopening a session with queued verdicts keeps the newest edit in the store', async () => {
   const { store, real, release, writes } = await heldStore();
@@ -1290,13 +1321,13 @@ async function scriptedStore(script: ('ok' | 'fail' | 'hang')[]): Promise<{ stor
   let n = 0;
   const store = new Proxy(real, {
     get: (t, k: string) => (k === 'setVerdict'
-      ? async (v: Verdict) => {
+      ? async (v: Verdict, signal?: AbortSignal, field?: VerdictEdit) => {
         const i = n++;
         if (i === 0) await gate;
         const what = script[i] ?? 'ok';
         if (what === 'hang') return new Promise<void>(() => undefined);
         if (what === 'fail') throw new Error(`disk full ${i}`);
-        return t.setVerdict(v);
+        return t.setVerdict(v, signal, field);
       }
       : t[k as keyof Store]),
   });

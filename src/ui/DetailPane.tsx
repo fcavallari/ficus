@@ -331,8 +331,14 @@ function Note({ vkey, fingerprint, saved, noteRef }: {
   // when the write runs (a click on Confirm may have come after the first keystroke, and its write may still be open).
   const live = useRef({ setNote, savedNoteAfterFailure });
   live.current = { setNote, savedNoteAfterFailure };
-  // The saved note changing from outside (another save) is not a local edit.
-  useEffect(() => { savedRef.current = saved; }, [saved]);
+  useEffect(() => {
+    // A freshly merged note may come from another tab. Refresh an untouched editor without replacing a local draft.
+    if (!pending.current && !edited.current && textRef.current === savedRef.current) {
+      textRef.current = saved;
+      setText(saved);
+    }
+    savedRef.current = saved;
+  }, [saved]);
 
   const flush = useRef(() => {
     clearTimeout(timer.current);
