@@ -3,7 +3,7 @@ import type { LoadedCapture } from '../src/ingest/load';
 import type { FileOp, Process } from '../src/model/types';
 import { analyze, type Finding, type QueueItem } from '../src/rules/engine';
 import { binTicks, buildLanes, rulerTicks, type LaneTick } from '../src/ui/lanes';
-import { capture, img, op, proc } from './synth';
+import { capture, img, op, persistenceItem, proc } from './synth';
 
 const T0 = Date.parse('2026-11-12T00:00:00.000Z');
 const at = (s: number) => new Date(T0 + s * 1000).toISOString();
@@ -126,6 +126,29 @@ describe('buildLanes', () => {
     const r = buildLanes(load([proc('1:1', [img({ token: '1:1', args: ['/bin/zsh'], time: at(1), seq: 1 })])], 0, 42),
       { mode: 'original', scope: 'all', flagged: [], selected: null });
     expect([r.t0, r.t1]).toEqual([ms(0), ms(42)]);
+  });
+
+  it('replays each launch-item record once while keeping its marker on every associated lane', () => {
+    const cap = load([proc('1:1', []), proc('2:1', []), proc('3:1', [])]);
+    cap.model.persistence.push(
+      persistenceItem({ id: 'btm:7', seq: 7, time: at(7), emitter: '1:1', instigator: '2:1', app: '3:1', plistPath: '/first.plist' }),
+      // Sequence numbers can repeat. This is a separate record at the same time.
+      persistenceItem({ id: 'btm:7', seq: 7, time: at(7), emitter: '1:1', instigator: '2:1', app: '3:1', plistPath: '/second.plist' }),
+    );
+    const { lanes, moments } = buildLanes(cap, { mode: 'original', scope: 'all', flagged: [], selected: null });
+    expect(lanes.map(l => [l.id, l.ticks.map(t => t.path)])).toEqual([
+      ['1:1', ['/first.plist', '/second.plist']],
+      ['2:1', ['/first.plist', '/second.plist']],
+      ['3:1', ['/first.plist', '/second.plist']],
+    ]);
+    expect(moments.map(m => [lanes[m.lane]!.id, m.e.path])).toEqual([
+      ['3:1', '/first.plist'], ['3:1', '/second.plist'],
+    ]);
+
+    const scoped = buildLanes(cap, { mode: 'original', scope: 'selected', flagged: [], selected: '2:1' });
+    expect(scoped.moments.map(m => [scoped.lanes[m.lane]!.id, m.e.path])).toEqual([
+      ['2:1', '/first.plist'], ['2:1', '/second.plist'],
+    ]);
   });
 });
 

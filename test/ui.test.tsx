@@ -3284,6 +3284,40 @@ test('the Timeline activity strip describes the shown lanes in both flagged and 
   expectStripLabel();
 });
 
+test('Timeline full range follows a growing capture and keeps an intentional zoom across Reload', async () => {
+  const name = 'synthetic-lab.jsonl';
+  const lines = [0, 10, 20, 40].map((second, i) => JSON.stringify({
+    global_seq_num: i, time: `2026-11-12T00:00:${String(second).padStart(2, '0')}Z`,
+    process: { audit_token: { pid: 800, pidversion: 1 } }, event: { write: { target: { path: `/tmp/event-${second}` } } },
+  }) + '\n');
+  const file = (count: number) => new NodeFile(lines.slice(0, count), name) as unknown as File;
+  const handle = fileHandle(name);
+  handle.getFile.mockResolvedValueOnce(file(2)).mockResolvedValueOnce(file(3)).mockResolvedValue(file(4));
+  handleBrowser([handle]);
+  runLoadMock.mockImplementation((input, progress, _signal, previous) => loadCapture(input, progress, previous));
+
+  await openWith(await openStore());
+  await user.click(screen.getByRole('button', { name: 'Choose capture files' }));
+  await headerShows('2 events');
+  const fingerprint = ctx.active!;
+  await user.click(screen.getByRole('tab', { name: 'Timeline' }));
+  expect(screen.getByText(/Full time range, 10 s/)).toBeInTheDocument();
+
+  await act(async () => { await ctx.reloadCaptures([fingerprint]); });
+  expect(ctx.active).toBe(fingerprint);
+  expect(screen.getByText(/Full time range, 20 s/)).toBeInTheDocument();
+  expect(screen.getByText('write /tmp/event-20')).toBeInTheDocument();
+
+  await user.click(screen.getByRole('button', { name: 'Zoom in' }));
+  const zoomed = screen.getByText(/00:00:05 to 00:00:15/).textContent;
+  await act(async () => { await ctx.reloadCaptures([fingerprint]); });
+  expect(screen.getByText(/00:00:05 to 00:00:15/)).toHaveTextContent(zoomed!);
+  expect(screen.queryByText('write /tmp/event-40')).not.toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Full range' }));
+  expect(screen.getByText(/Full time range, 40 s/)).toBeInTheDocument();
+  expect(screen.getByText('write /tmp/event-40')).toBeInTheDocument();
+});
+
 test('the Timeline tab lays out the flagged lineage as lanes, replays moments and opens a lane in the detail pane', async () => {
   render(<App />);
   await newSession('lab');
