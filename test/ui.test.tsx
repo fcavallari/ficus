@@ -343,7 +343,7 @@ test.each([
     await act(async () => { await ctx.setVerdict(procId, 'confirmed', 'older note'); });
     await user.click(screen.getByRole('button', { name: 'Save session' }));
     await closing;
-    await act(async () => { await ctx.setNote(procId, 'newer note', ctx.active!); });
+    await act(async () => { await ctx.setNote(procId, 'newer note', ctx.active!, ctx.session!.id); });
 
     if (secondButton === 'Export session') await user.click(screen.getByRole('tab', { name: 'Suspicious' }));
     await user.click(screen.getByRole('button', { name: secondButton }));
@@ -922,6 +922,72 @@ async function heldStore(): Promise<{ store: Store; real: Store; release(): void
 const firstQueueRow = async (): Promise<HTMLElement> => within(await screen.findByRole('listbox', { name: /flagged/i })).getAllByRole('option')[0]!;
 const firstProc = (): string => ctx.capture!.analysis.queue.find(q => q.kind === 'process')!.procId!;
 
+test('a draft typed while an imported copy is opening stays in the original session', async () => {
+  const store = await openStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  const fingerprint = ctx.active!;
+  await act(async () => { await ctx.setVerdict(id, 'confirmed', 'note in the backup'); });
+  const backup = await exportSession(store, sid, { includeEnv: false });
+
+  await user.click(screen.getByRole('tab', { name: 'Suspicious' }));
+  await user.upload(screen.getByLabelText('Import session'), new File(
+    [JSON.stringify(backup)], 'copy.ficus-session.json', { type: 'application/json' },
+  ));
+  const open = await screen.findByRole('button', { name: 'Open' });
+  const imported = (await store.listSessions()).find(s => s.id !== sid)!;
+
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let reading!: () => void;
+  const readStarted = new Promise<void>(resolve => { reading = resolve; });
+  const listCaptures = store.listCaptures.bind(store);
+  vi.spyOn(store, 'listCaptures').mockImplementation(async sessionId => {
+    if (sessionId === imported.id) {
+      reading();
+      await gate;
+    }
+    return listCaptures(sessionId);
+  });
+  await user.click(open);
+  await readStarted;
+
+  await user.click(screen.getByRole('tab', { name: 'Triage' }));
+  act(() => { ctx.selectProc(id); });
+  expect(ctx.session?.id).toBe(sid);
+  const note = screen.getByRole('textbox', { name: 'Note' });
+  expect(note).toHaveValue('note in the backup');
+  await act(async () => {
+    fireEvent.change(note, { target: { value: 'draft typed in the original' } });
+    release();
+  });
+
+  expect(ctx.session?.id).toBe(imported.id);
+  await act(async () => {
+    expect(await ctx.setNote(id, 'late write from the original', fingerprint, sid)).toBe(false);
+  });
+  await waitFor(async () => {
+    expect(await store.listVerdicts(sid)).toMatchObject([{ procKey: id, status: 'confirmed', note: 'draft typed in the original' }]);
+  });
+  expect(await store.listVerdicts(imported.id)).toMatchObject([{ procKey: id, status: 'confirmed', note: 'note in the backup' }]);
+});
+
+test('closing a session flushes the open note draft', async () => {
+  const store = await openStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  act(() => { ctx.selectProc(id); });
+  fireEvent.change(screen.getByRole('textbox', { name: 'Note' }), { target: { value: 'draft before closing' } });
+  act(() => { ctx.closeSession(); });
+
+  expect(ctx.session).toBeNull();
+  await waitFor(async () => {
+    expect(await store.listVerdicts(sid)).toMatchObject([{ procKey: id, note: 'draft before closing' }]);
+  });
+});
+
 test('a note saved while a verdict write is still held keeps the verdict, and the store ends on the last write', async () => {
   const { store, real, release, writes } = await heldStore();
   const sid = await openWith(store);
@@ -930,7 +996,7 @@ test('a note saved while a verdict write is still held keeps the verdict, and th
   const fp = ctx.active!;
   await act(async () => {
     const confirm = ctx.toggleVerdict(id, 'confirmed');   // the store holds this write
-    const note = ctx.setNote(id, 'dropper', fp);          // the rendered status is still "unreviewed"; the verdict is not
+    const note = ctx.setNote(id, 'dropper', fp, sid);     // the rendered status is still "unreviewed"; the verdict is not
     release();
     await Promise.all([confirm, note]);
   });
@@ -955,7 +1021,7 @@ test.each(['verdict', 'note'] as const)('a stale tab can edit the %s without ove
       await ctx.toggleVerdict(id, 'confirmed');
     } else {
       await otherTab.setVerdict({ ...original!, status: 'confirmed' });
-      await ctx.setNote(id, 'newer note', ctx.active!);
+      await ctx.setNote(id, 'newer note', ctx.active!, sid);
     }
   });
 
@@ -979,7 +1045,7 @@ test('reopening a session with queued verdicts keeps the newest edit in the stor
   let note!: Promise<boolean>;
   act(() => {
     first = ctx.setVerdict(id, 'confirmed');
-    note = ctx.setNote(id, 'reviewed the command line', fp);
+    note = ctx.setNote(id, 'reviewed the command line', fp, sid);
   });
   act(() => { ctx.closeSession(); });
   await act(async () => { await ctx.openSession(sid); });
@@ -1312,7 +1378,7 @@ test('c then n then typing under the unreviewed filter puts the note on the proc
   await user.keyboard('seen in the capture');
   await user.tab();
   expect(setNote).toHaveBeenCalledTimes(1);
-  expect(setNote).toHaveBeenCalledWith(id, 'seen in the capture', cap.fingerprint, { size: cap.size, contentHash: cap.contentHash });
+  expect(setNote).toHaveBeenCalledWith(id, 'seen in the capture', cap.fingerprint, 's', { size: cap.size, contentHash: cap.contentHash });
 }, 60_000);
 
 test('a selected persistence-only row is still selected after Triage, Tree, Triage', async () => {
@@ -1480,12 +1546,12 @@ test.each([
 
 test('a successful verdict change does not clear an unsaved note on the same process', async () => {
   const { store, release } = await scriptedStore(['fail', 'ok']);
-  await openWith(store);
+  const sid = await openWith(store);
   await drop('synthetic-lab.jsonl');
   const id = firstProc();
   const fp = ctx.active!;
   release();
-  await act(async () => { expect(await ctx.setNote(id, 'unsaved note', fp)).toBe(false); });
+  await act(async () => { expect(await ctx.setNote(id, 'unsaved note', fp, sid)).toBe(false); });
   await act(async () => { await ctx.setVerdict(id, 'confirmed'); });
   vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
 
@@ -1493,7 +1559,7 @@ test('a successful verdict change does not clear an unsaved note on the same pro
   expect(await screen.findByText(/Export blocked.*unsaved/i)).toBeInTheDocument();
   expect(URL.createObjectURL).not.toHaveBeenCalled();
 
-  await act(async () => { expect(await ctx.setNote(id, 'unsaved note', fp)).toBe(true); });
+  await act(async () => { expect(await ctx.setNote(id, 'unsaved note', fp, sid)).toBe(true); });
   await user.click(screen.getByRole('button', { name: 'Save session' }));
   await waitFor(() => { expect(URL.createObjectURL).toHaveBeenCalledOnce(); });
   expect(await readBlob(vi.mocked(URL.createObjectURL).mock.calls[0]![0] as Blob)).toContain('unsaved note');
@@ -1543,7 +1609,7 @@ test('discarding a failed note keeps export blocked by a failed verdict for the 
   vi.spyOn(store, 'setVerdict').mockRejectedValue(new Error('disk full'));
   await act(async () => {
     await ctx.setVerdict(id, 'confirmed');
-    await ctx.setNote(id, 'failed draft', ctx.active!);
+    await ctx.setNote(id, 'failed draft', ctx.active!, sid);
     ctx.selectProc(id);
   });
   await user.click(screen.getByRole('button', { name: 'Discard failed note edit' }));
@@ -1603,7 +1669,7 @@ test('write A fails then write B fails: nothing unsaved stays on screen, and the
   const id = firstProc();
   await act(async () => {
     const a = ctx.toggleVerdict(id, 'confirmed');
-    const b = ctx.setNote(id, 'maybe', ctx.active!);
+    const b = ctx.setNote(id, 'maybe', ctx.active!, sid);
     release();
     await Promise.all([a, b]);
   });
@@ -1621,7 +1687,7 @@ test('a note queued behind a failed verdict saves the note with the last committ
   const id = firstProc();
   await act(async () => {
     const a = ctx.toggleVerdict(id, 'confirmed');
-    const b = ctx.setNote(id, 'n', ctx.active!);
+    const b = ctx.setNote(id, 'n', ctx.active!, sid);
     release();
     await Promise.all([a, b]);
   });
@@ -1671,7 +1737,7 @@ test('write A succeeds then write B fails: the screen goes back to A, which is w
   const id = firstProc();
   await act(async () => {
     const a = ctx.toggleVerdict(id, 'confirmed');
-    const b = ctx.setNote(id, 'lost', ctx.active!);
+    const b = ctx.setNote(id, 'lost', ctx.active!, sid);
     release();
     await Promise.all([a, b]);
   });
@@ -1932,7 +1998,7 @@ test('note is saved on blur, only when it changed', async () => {
   expect(setNote).not.toHaveBeenCalled();
   await user.type(note, 'phishing prompt');
   await user.tab();
-  expect(setNote).toHaveBeenCalledWith(await osascriptId(), 'phishing prompt', cap.fingerprint, { size: cap.size, contentHash: cap.contentHash });
+  expect(setNote).toHaveBeenCalledWith(await osascriptId(), 'phishing prompt', cap.fingerprint, 's', { size: cap.size, contentHash: cap.contentHash });
 }, 60_000);
 
 test('pressing the verdict a process already has takes it back to unreviewed (button and key)', async () => {
@@ -2924,7 +2990,7 @@ test('Reload keeps an older Suspicious verdict and both notes when a late exec m
     vi.setSystemTime(now);
     await act(async () => { await ctx.setVerdict('800:1', 'confirmed', 'Suspicious first image'); });
     vi.setSystemTime(now + 1000);
-    await act(async () => { await ctx.setNote('800:2', 'Later image note', fingerprint); });
+    await act(async () => { await ctx.setNote('800:2', 'Later image note', fingerprint, sid); });
   } finally { vi.useRealTimers(); }
   expect(await store.listVerdicts(sid)).toMatchObject([
     { procKey: '800:1', status: 'confirmed' }, { procKey: '800:2', status: 'unreviewed' },

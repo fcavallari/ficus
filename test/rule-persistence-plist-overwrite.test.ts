@@ -1,8 +1,9 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { analyze } from '../src/rules/engine';
 import type { CaptureModel, FileOp } from '../src/model/types';
+import { RULES } from '../src/rules/rules';
 import { coverage } from '../src/ui/triage-model';
-import { apple, capture, op, proc } from './synth';
+import { apple, capture, op, persistenceItem, proc } from './synth';
 
 const findings = (m: CaptureModel) =>
   [...analyze(m).findings.values()].flat().filter(f => f.ruleId === 'persistence-plist');
@@ -23,6 +24,34 @@ describe('persistence-plist: plists overwritten in place', () => {
     const f = findings(writer(viaClose('/Users/u/Library/LaunchAgents/x.plist')));
     expect(f.map(x => x.severity)).toEqual(['high']);
     expect(f[0]!.evidence).toContain('modified in place /Users/u/Library/LaunchAgents/x.plist (seen at close)');
+  });
+
+  test('looks up a normalized registration once and attributes matching writes to its owner', () => {
+    const path = '/Users/u/Library/LaunchAgents/Example.plist';
+    const plistPath = vi.fn(() => '/users/u/library/launchagents/example.plist');
+    const registration = {
+      ...persistenceItem({ app: '300:1' }),
+      get plistPath() { return plistPath(); },
+    };
+    const writers = ['100:1', '200:1'].map(id =>
+      proc(id, [apple('/bin/cat', ['cat'])], { fileOps: [op('write', path)] }));
+    const owner = proc('300:1', [apple('/Applications/Example.app/Contents/MacOS/Example', ['Example'])]);
+    const m = capture([...writers, owner], [registration]);
+    const plistRules = RULES.filter(rule => rule.id === 'persistence-plist');
+
+    const result = analyze(m, plistRules);
+
+    for (const p of writers) {
+      expect(result.findings.get(p.id)).toMatchObject([{
+        severity: 'high',
+        evidence: `modified in place ${path} (registration attributed to Example (pid 300))`,
+      }]);
+    }
+    expect(plistPath).toHaveBeenCalledOnce();
+
+    m.persistence.length = 0;
+    const updated = analyze(m, plistRules);
+    expect(updated.findings.get('100:1')?.[0]?.evidence).toBe(`modified in place ${path}`);
   });
 
   test('create then write of the same plist by one process: one entry, says wrote', () => {
