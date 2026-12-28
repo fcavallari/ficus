@@ -142,7 +142,9 @@ export function ConfirmedTab() {
                   {v.snapshot.path && <code className="small">{[v.snapshot.path, ...(v.snapshot.args?.slice(1) ?? [])].join(' ')}</code>}
                   {v.snapshot.ruleIds.length > 0 && <div className="muted small">rules: {v.snapshot.ruleIds.join(', ')}</div>}
                   {group.filter(member => member.note).map(member => {
-                    const pid = processes?.get(member.procKey)?.pid;
+                    // Saved process keys encode a PID as pid:pidversion or ghost:pid.
+                    const savedPid = /^(?:(\d+):\d+|ghost:(\d+))$/.exec(member.procKey);
+                    const pid = processes?.get(member.procKey)?.pid ?? savedPid?.[1] ?? savedPid?.[2];
                     return <p key={member.procKey} className="note">
                       {pid !== undefined && <span className="muted small">PID {pid} </span>}{member.note}
                     </p>;

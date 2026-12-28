@@ -1665,6 +1665,16 @@ test('next to a confirmed launch item, only the confirmed process is counted as 
   expect(screen.getByText(/Launch items are exported from their snapshot/)).toBeInTheDocument();
 });
 
+test('Suspicious notes keep PID labels for saved process keys when the capture is unloaded', async () => {
+  await confirmedTab('700:3', '703:7', 'ghost:705', 'i:btm:12', 'legacy');
+  const list = within(screen.getByRole('list', { name: 'Suspicious processes' }));
+  expect(list.getByText('note 700:3')).toHaveTextContent(/^PID 700 note 700:3$/);
+  expect(list.getByText('note 703:7')).toHaveTextContent(/^PID 703 note 703:7$/);
+  expect(list.getByText('note ghost:705')).toHaveTextContent(/^PID 705 note ghost:705$/);
+  expect(list.getByText('note i:btm:12')).toHaveTextContent(/^note i:btm:12$/);
+  expect(list.getByText('note legacy')).toHaveTextContent(/^note legacy$/);
+});
+
 test('a session with no confirmed launch item does not mention them', async () => {
   await confirmedTab('700:1');
   expect(await screen.findByText(/Details for 1 suspicious process is left out/)).toBeInTheDocument();
@@ -1959,6 +1969,23 @@ test('Show in tree reveals an unflagged process inside a fold, opening just that
   expect(folds.filter(el => el.getAttribute('aria-expanded') === 'true')).toHaveLength(1);   // the other fold stays closed
   expect(folds.some(el => el.getAttribute('aria-expanded') === 'false')).toBe(true);
 }, 60_000);
+
+test('Tree shows manual verdict badges on a process outside the queue', async () => {
+  const cap = await treeSession();
+  const target = procNamed(cap.model, 'git');
+  expect(cap.analysis.queue.some(q => q.members.includes(target.id))).toBe(false);
+  act(() => { ctx.showInTree(target.id); });
+  const row = () => within(screen.getByRole('treeitem', { selected: true }));
+  const detail = within(screen.getByRole('region', { name: 'Selected process' }));
+  expect(row().queryByTitle(/^Verdict:/)).not.toBeInTheDocument();
+
+  await user.click(detail.getByRole('button', { name: 'Mark suspicious' }));
+  expect(await row().findByTitle('Verdict: Suspicious')).toBeInTheDocument();
+  await user.click(detail.getByRole('button', { name: 'Mark benign' }));
+  expect(await row().findByTitle('Verdict: Benign')).toBeInTheDocument();
+  await user.click(detail.getByRole('button', { name: 'Mark benign' }));
+  await waitFor(() => { expect(row().queryByTitle(/^Verdict:/)).not.toBeInTheDocument(); });
+});
 
 test('Show in tree from the triage screen (key t) lands on the process', async () => {
   await treeSession('triage');
