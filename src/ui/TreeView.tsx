@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import type { LoadedCapture } from '../ingest/load';
 import { displayName, type ParentMode } from '../model/relations';
 import type { ProcId } from '../model/types';
@@ -28,7 +28,7 @@ const indent = (depth: number): number => 8 + Math.min(depth, MAX_INDENT) * 16;
 
 /** Where a row stands to the selected process: one of its ancestors, or under it. */
 type Lineage = 'anc' | 'desc' | null;
-interface RowProps { style?: CSSProperties; onToggle(key: string, open: boolean): void; lineage?: Lineage }
+interface RowProps { id: string; active: boolean; style?: CSSProperties; onToggle(key: string, open: boolean): void; lineage?: Lineage }
 const linClass = (l: Lineage | undefined): string => (l ? ` lin-${l}` : '');
 
 /** One hanging line per ancestor level, through the twisty of each ancestor: the roots the row hangs from. */
@@ -41,9 +41,9 @@ function Twisty({ show, open, onClick }: { show: boolean; open: boolean; onClick
   return <span className="twisty" aria-hidden="true" onClick={onClick && (e => { e.stopPropagation(); onClick(); })}>{show ? (open ? '▾' : '▸') : ''}</span>;
 }
 
-function NodeItem({ row, cap, flag, routine, status, selected, onSelect, style, onToggle, lineage }: RowProps & {
+function NodeItem({ id, active, row, cap, flag, routine, status, selected, onSelect, style, onToggle, lineage }: RowProps & {
   row: NodeRow; cap: LoadedCapture; flag: QueueItem | undefined; routine: boolean; status: Status | undefined;
-  selected: boolean; onSelect(id: ProcId): void;
+  selected: boolean; onSelect(): void;
 }) {
   const proc = cap.model.processes.get(row.id);
   const name = displayName(cap.model, row.id);
@@ -51,10 +51,10 @@ function NodeItem({ row, cap, flag, routine, status, selected, onSelect, style, 
   const label = args ? `${name} ${args}` : name;
   const st: Status = status ?? 'unreviewed';
   return (
-    <div role="treeitem" aria-level={row.depth + 1} aria-selected={selected} aria-expanded={row.expandable ? row.expanded : undefined}
+    <div id={id} role="treeitem" aria-level={row.depth + 1} aria-selected={selected} aria-expanded={row.expandable ? row.expanded : undefined}
       style={{ ...style, paddingLeft: indent(row.depth) }}
-      className={`trow${selected ? ' sel' : ''}${linClass(lineage)}${routine ? ' routine' : ''}${proc?.ghost ? ' ghost' : ''}`}
-      onClick={() => { onSelect(row.id); }}>
+      className={`trow${active ? ' active' : ''}${selected ? ' sel' : ''}${linClass(lineage)}${routine ? ' routine' : ''}${proc?.ghost ? ' ghost' : ''}`}
+      onClick={onSelect}>
       <Guides depth={row.depth} />
       <Twisty show={row.expandable} open={row.expanded}
         onClick={row.expandable ? () => { onToggle(row.key, !row.expanded); } : undefined} />
@@ -77,12 +77,13 @@ function NodeItem({ row, cap, flag, routine, status, selected, onSelect, style, 
 }
 
 /** The grey rows: a fold of unflagged processes, or the group of processes caught in a parent cycle. */
-function GreyItem({ row, text, count, style, onToggle, lineage }: RowProps & { row: FoldRow | GroupRow; text: string; count?: string }) {
-  const flip = () => { onToggle(row.key, !row.expanded); };
+function GreyItem({ id, active, row, text, count, style, onToggle, onActivate, lineage }: RowProps & {
+  row: FoldRow | GroupRow; text: string; count?: string; onActivate(): void;
+}) {
   return (
-    <div role="treeitem" aria-level={row.depth + 1} aria-selected={false} aria-expanded={row.expanded} tabIndex={0}
-      style={{ ...style, paddingLeft: indent(row.depth) }} className={`trow fold${linClass(lineage)}`} onClick={flip}
-      onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); flip(); } }}>
+    <div id={id} role="treeitem" aria-level={row.depth + 1} aria-selected={false} aria-expanded={row.expanded}
+      style={{ ...style, paddingLeft: indent(row.depth) }} className={`trow fold${active ? ' active' : ''}${linClass(lineage)}`}
+      onClick={() => { onActivate(); onToggle(row.key, !row.expanded); }}>
       <Guides depth={row.depth} />
       <Twisty show open={row.expanded} />
       <span className="tname truncate" title={text}>{text}</span>
@@ -99,6 +100,10 @@ function TreeInner({ cap, queue: triageQueue }: { cap: LoadedCapture; queue: Que
   const [mode, setMode] = useState<ParentMode>('original');
   const [fold, setFold] = useState(true);
   const [search, setSearch] = useState('');
+  // Grey rows can hold keyboard focus while the detail pane keeps the selected process.
+  const [activeBranch, setActiveBranch] = useState<string | null>(null);
+  const treeId = useId();
+  const rowId = (key: string) => `${treeId}-${key}`;
   /** Expand/collapse choices; they belong to one search text (a new search starts from the defaults). */
   const [ovState, setOvState] = useState<{ search: string; map: Map<string, boolean> }>({ search: '', map: NO_OVERRIDES });
   const overrides = ovState.search === search ? ovState.map : NO_OVERRIDES;
@@ -143,6 +148,7 @@ function TreeInner({ cap, queue: triageQueue }: { cap: LoadedCapture; queue: Que
   const reveal = useCallback((id: ProcId, m: ParentMode, resetSearch: boolean, withChildren = false) => {
     const f = forestOf(cap.model, m);
     if (!f.parent.has(id)) return;
+    setActiveBranch(null);
     const keys = revealKeys(f, keepSet(f, flagged), fold, id);
     if (withChildren && (f.kids.get(id)?.length ?? 0) > 0) keys.push(nodeKey(id));
     open(keys, resetSearch);
@@ -161,6 +167,7 @@ function TreeInner({ cap, queue: triageQueue }: { cap: LoadedCapture; queue: Que
 
   const changeMode = (m: ParentMode) => {
     setMode(m);
+    setActiveBranch(null);
     if (selected !== null) reveal(selected, m, false);
   };
 
@@ -172,24 +179,28 @@ function TreeInner({ cap, queue: triageQueue }: { cap: LoadedCapture; queue: Que
     });
   }, [search]);
 
-  const { scroller, mode: vmode, v } = useVirtualRows(rows.length, ROW_H);
+  const selRow = selected !== null ? rows.findIndex(r => r.kind === 'node' && r.id === selected) : -1;
+  const branchIndex = activeBranch === null ? -1 : rows.findIndex(r => r.key === activeBranch);
+  const activeIndex = branchIndex >= 0 ? branchIndex : selRow;
+  const activeRow = rows[activeIndex];
+  const { scroller, mode: vmode, v } = useVirtualRows(rows.length, ROW_H, activeIndex);
+  const virtualItems = vmode === 'virtual' ? v.getVirtualItems() : [];
+  const activeMounted = activeRow && (vmode === 'plain' || virtualItems.some(item => item.index === activeIndex));
   /** Moves the row into view: `centre` for a reveal, otherwise only as far as needed (keys, clicks). */
-  const scrollTo = (id: ProcId, centre: boolean): boolean => {
-    const i = rows.findIndex(r => r.kind === 'node' && r.id === id);
-    if (i < 0) return false;
+  const scrollTo = (i: number, centre: boolean) => {
+    const row = rows[i];
+    if (!row) return;
     if (vmode === 'virtual') v.scrollToIndex(i, { align: centre ? 'center' : 'auto' });
-    else scroller.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: centre ? 'center' : 'nearest' });
-    return true;
+    else document.getElementById(rowId(row.key))?.scrollIntoView?.({ block: centre ? 'center' : 'nearest' });
   };
-  // The selection follows keys and clicks. Rows do not change then, so this must not wait for them.
+  // Scroll for an active row change, without jumping back when the user scrolls or the same row moves.
   useEffect(() => {
-    if (selected === null || revealTo !== null || vmode === 'pending') return;
-    scrollTo(selected, false);
-  }, [selected, vmode]);
+    if (revealTo === null && vmode !== 'pending') scrollTo(activeIndex, false);
+  }, [activeRow?.key, vmode]);
   // A reveal waits for the render that carries its expanded rows, then is done: it never lingers.
   useEffect(() => {
     if (revealTo === null || vmode === 'pending') return;
-    scrollTo(revealTo, true);
+    scrollTo(rows.findIndex(row => row.key === nodeKey(revealTo)), true);
     setRevealTo(null);
     if (focusAfterReveal.current) { focusAfterReveal.current = false; scroller.current?.focus({ preventScroll: true }); }
   }, [revealTo, rows, vmode]);
@@ -198,7 +209,6 @@ function TreeInner({ cap, queue: triageQueue }: { cap: LoadedCapture; queue: Que
    * The selected process's lineage under the current mode: its ancestors by id, and the rows under it, which are the
    * rows right after it that sit deeper (one contiguous run, so no subtree walk however large it is).
    */
-  const selRow = selected !== null ? rows.findIndex(r => r.kind === 'node' && r.id === selected) : -1;
   const ancestors = useMemo(() => {
     const s = new Set<ProcId>();
     if (selected === null) return s;
@@ -216,47 +226,51 @@ function TreeInner({ cap, queue: triageQueue }: { cap: LoadedCapture; queue: Que
   const lineageOf = (i: number, row: TreeRow): Lineage =>
     (selRow >= 0 && i > selRow && i < descEnd ? 'desc' : row.kind === 'node' && ancestors.has(row.id) ? 'anc' : null);
 
-  const select = useCallback((id: ProcId) => {
+  const activate = (row: TreeRow) => {
     setRevealTo(null);
-    c.selectProc(id);
+    setActiveBranch(row.kind === 'node' ? null : row.key);
+    if (row.kind === 'node') c.selectProc(row.id);
     scroller.current?.focus({ preventScroll: true });
-  }, [c, scroller]);
+  };
 
   const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.metaKey || e.ctrlKey || e.altKey || e.target !== e.currentTarget) return;
-    const nodes = rows.filter((r): r is NodeRow => r.kind === 'node');
-    const cur = nodes.find(r => r.id === selected);
     const go = (to: TreeRow | undefined) => {
-      if (to?.kind !== 'node') return;
+      if (!to) return;
       e.preventDefault();
-      setRevealTo(null);
-      c.selectProc(to.id);
+      activate(to);
     };
-    const at = cur ? rows.indexOf(cur) : -1;
+    const cur = activeRow;
     switch (e.key) {
-      case 'ArrowDown': go(cur ? nodes[nodes.indexOf(cur) + 1] : nodes[0]); break;
-      case 'ArrowUp': go(cur ? nodes[nodes.indexOf(cur) - 1] : nodes[nodes.length - 1]); break;
+      case 'ArrowDown': go(rows[activeIndex + 1]); break;
+      case 'ArrowUp': go(rows[cur ? activeIndex - 1 : rows.length - 1]); break;
       case 'ArrowRight':
-        if (!cur?.expandable) break;
+        if (!cur || (cur.kind === 'node' && !cur.expandable)) break;
         e.preventDefault();
-        if (cur.expanded) go(rows[at + 1]); else toggle(cur.key, true);
+        if (cur.expanded) go(rows[activeIndex + 1]); else toggle(cur.key, true);
         break;
       case 'ArrowLeft':
         if (!cur) break;
         e.preventDefault();
         if (cur.expanded) { toggle(cur.key, false); break; }
-        for (let j = at - 1; j >= 0; j--) if (rows[j]!.depth < cur.depth) { go(rows[j]); break; }
+        for (let j = activeIndex - 1; j >= 0; j--) if (rows[j]!.depth < cur.depth) { go(rows[j]); break; }
+        break;
+      case 'Enter': case ' ':
+        if (!cur || cur.kind === 'node') break;
+        e.preventDefault();
+        toggle(cur.key, !cur.expanded);
         break;
     }
   };
 
   const renderRow = (row: TreeRow, i: number, style?: CSSProperties) => {
-    const lineage = lineageOf(i, row);
-    if (row.kind === 'fold') return <GreyItem key={row.key} row={row} text={row.label} count={`${fmt(row.total)} processes`} style={style} onToggle={toggle} lineage={lineage} />;
-    if (row.kind === 'group') return <GreyItem key={row.key} row={row} text={`unreachable (parent cycle) ×${row.total}`} style={style} onToggle={toggle} />;
+    const props = { id: rowId(row.key), active: i === activeIndex, style, onToggle: toggle, lineage: lineageOf(i, row) };
+    if (row.kind !== 'node') return <GreyItem key={row.key} {...props} row={row} onActivate={() => { activate(row); }}
+      text={row.kind === 'fold' ? row.label : `unreachable (parent cycle) ×${row.total}`}
+      count={row.kind === 'fold' ? `${fmt(row.total)} processes` : undefined} />;
     const flag = badge.get(row.id);
-    return <NodeItem key={row.key} row={row} cap={cap} flag={flag} routine={flag !== undefined && !flaggedSet.has(row.id)}
-      status={verdicts.get(row.id)?.status} selected={row.id === selected} style={style} onToggle={toggle} onSelect={select} lineage={lineage} />;
+    return <NodeItem key={row.key} {...props} row={row} cap={cap} flag={flag} routine={flag !== undefined && !flaggedSet.has(row.id)}
+      status={verdicts.get(row.id)?.status} selected={row.id === selected} onSelect={() => { activate(row); }} />;
   };
   const origin = c.triageOrigin ?? null;
   const originName = (() => {
@@ -282,6 +296,7 @@ function TreeInner({ cap, queue: triageQueue }: { cap: LoadedCapture; queue: Que
               const text = e.target.value;
               // Leaving a search with something selected: keep it on screen (it may sit in a fold or a collapsed branch).
               setSearch(text);
+              setActiveBranch(null);
               if (text.trim() === '' && selected !== null) reveal(selected, mode, true);
             }} />
           <div className="row">
@@ -291,14 +306,15 @@ function TreeInner({ cap, queue: triageQueue }: { cap: LoadedCapture; queue: Que
               </select>
             </label>
             <label className="inline">
-              <input type="checkbox" checked={fold} onChange={e => { setFold(e.target.checked); }} />Fold unflagged
+              <input type="checkbox" checked={fold} onChange={e => { setFold(e.target.checked); setActiveBranch(null); }} />Fold unflagged
             </label>
           </div>
         </div>
-        <div ref={scroller} role="tree" aria-label="Process tree" tabIndex={0} className={`qscroll tscroll roots-${mode}`} onKeyDown={onKey}>
+        <div ref={scroller} role="tree" aria-label="Process tree" tabIndex={0} className={`qscroll tscroll roots-${mode}`} onKeyDown={onKey}
+          aria-activedescendant={activeMounted ? rowId(activeRow.key) : undefined}>
           {vmode === 'virtual' && (
             <div style={{ height: v.getTotalSize(), position: 'relative' }}>
-              {v.getVirtualItems().map(vi => renderRow(rows[vi.index]!, vi.index, rowStyle(vi.start)))}
+              {virtualItems.map(vi => renderRow(rows[vi.index]!, vi.index, rowStyle(vi.start)))}
             </div>
           )}
           {vmode === 'plain' && rows.map((r, i) => renderRow(r, i, { height: ROW_H }))}

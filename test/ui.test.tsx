@@ -2200,6 +2200,40 @@ test('Tree disclosure toggles another branch without changing the selected proce
   expect(branch).toHaveAttribute('aria-selected', 'true');
 });
 
+test('Tree arrows enter, expand and leave a folded branch', async () => {
+  const parent = proc('100:1', [synthImg({ path: '/opt/example/reviewed-parent', signingId: null })]);
+  const child = proc('101:1', [apple('/usr/bin/true', ['true'])], { originalParent: parent.id });
+  const model = capture([parent, child]);
+  runLoadMock.mockResolvedValue({ fingerprint: 'tree-fold-keys', fileName: 'tree.jsonl', size: 1, model, analysis: analyze(model) });
+  await openWith(await openStore());
+  await drop('synthetic-lab.jsonl');
+  await user.click(screen.getByRole('tab', { name: 'Tree' }));
+  const tree = screen.getByRole('tree', { name: 'Process tree' });
+  const fold = within(tree).getByRole('treeitem', { name: /unflagged: true/i });
+  const activeRow = () => document.getElementById(tree.getAttribute('aria-activedescendant') ?? '');
+  tree.focus();
+  await user.keyboard('{ArrowDown}{ArrowRight}');
+  expect(activeRow()).toBe(fold);
+  expect(ctx.selected).toBe(parent.id);
+  expect(fold).toHaveAttribute('aria-expanded', 'false');
+
+  await user.keyboard('{ArrowRight}');
+  expect(activeRow()).toBe(fold);
+  expect(fold).toHaveAttribute('aria-expanded', 'true');
+  await user.keyboard('{ArrowDown}');
+  expect(activeRow()).toHaveTextContent('pid 101');
+  expect(ctx.selected).toBe(child.id);
+
+  await user.keyboard('{ArrowLeft}{ArrowLeft}');
+  expect(activeRow()).toBe(fold);
+  expect(fold).toHaveAttribute('aria-expanded', 'false');
+  await user.keyboard('{ArrowUp}');
+  expect(activeRow()).toHaveTextContent('pid 100');
+  await user.keyboard('{ArrowDown}');
+  expect(activeRow()).toBe(fold);
+  expect(tree).toHaveFocus();
+});
+
 test('mode switch moves sleep 90 under launchd', async () => {
   await treeSession();
   const sleep = await screen.findByText(/sleep 90/);
@@ -2397,6 +2431,41 @@ function fakeLayout(height = 84): { scrollTo: ReturnType<typeof vi.fn>; restore(
     },
   };
 }
+
+test.each(['process', 'fold'] as const)('Tree keeps the active %s mounted after scrolling away', async target => {
+  const layout = fakeLayout();
+  try {
+    const parent = proc('100:1', [synthImg({ path: '/opt/example/first-parent', signingId: null, seq: 1 })]);
+    const child = proc('101:1', [apple('/usr/bin/true', ['true'], { seq: 2 })], { originalParent: parent.id });
+    const others = Array.from({ length: 100 }, (_, i) => proc(`${200 + i}:1`, [
+      synthImg({ path: `/opt/example/other-${i}`, signingId: null, seq: i + 3 }),
+    ]));
+    const model = capture([parent, child, ...others]);
+    runLoadMock.mockResolvedValue({ fingerprint: 'tree-active-row', fileName: 'tree.jsonl', size: 1, model, analysis: analyze(model) });
+    await openWith(await openStore());
+    await drop('synthetic-lab.jsonl');
+    await user.click(screen.getByRole('tab', { name: 'Tree' }));
+    const tree = screen.getByRole('tree', { name: 'Process tree' });
+    tree.focus();
+    await user.keyboard(target === 'process' ? '{ArrowDown}' : '{ArrowDown}{ArrowRight}');
+    const id = tree.getAttribute('aria-activedescendant');
+    expect(id).toBeTruthy();
+    const active = document.getElementById(id!);
+    expect(active).toHaveTextContent(target === 'process' ? 'first-parent' : 'unflagged: true');
+
+    layout.scrollTo.mockClear();
+    tree.scrollTop = 80 * 28;
+    fireEvent.scroll(tree);
+    await waitFor(() => {
+      expect(within(tree).getByText('other-78')).toBeInTheDocument();
+      expect(within(tree).queryByText('other-0')).not.toBeInTheDocument();
+    });
+    expect(tree).toHaveAttribute('aria-activedescendant', id);
+    expect(tree).toContainElement(active);
+    expect(document.getElementById(id!)).toBe(active);
+    expect(layout.scrollTo).not.toHaveBeenCalled();
+  } finally { layout.restore(); }
+});
 
 test('the virtual Triage list keeps aria-activedescendant mounted after scrolling away', async () => {
   const layout = fakeLayout(96);
