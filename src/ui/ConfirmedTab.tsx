@@ -39,6 +39,9 @@ export interface SaveSession {
   done: string | null;
 }
 
+// The header and Suspicious tab can have saves in flight for the same session, even after a view change.
+const folderSaves = new Map<string, Promise<void>>();
+
 /**
  * Saves the open session as a JSON file, with the export options chosen on the Confirmed tab. Where the browser can
  * write into a folder (Chromium), the file goes into the remembered folder, asking for one the first time, and replaces
@@ -50,7 +53,7 @@ export function useSaveSession(): SaveSession {
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
   const session = c.session!;
-  const fail = (e: unknown) => { setError(e instanceof Error ? e.message : String(e)); };
+  const fail = (e: unknown) => { setDone(null); setError(e instanceof Error ? e.message : String(e)); };
 
   const save = async () => {
     setError(null); setDone(null);
@@ -60,12 +63,22 @@ export function useSaveSession(): SaveSession {
     try {
       if (folderSupported()) {
         // Permission first: the browser only asks while it is handling the click.
-        let dir = c.saveFolder && await permitted(c.saveFolder, 'readwrite', true) ? c.saveFolder : null;
-        dir ??= await c.chooseSaveFolder();
-        if (!dir) return;   // picker closed: nothing saved, nothing to report
-        const data = await snapshot();
-        await writeFile(dir, name, JSON.stringify(data, null, 2));
-        setDone(`Saved ${name} in “${dir.name}”.`);
+        const destination = (async () => c.saveFolder && await permitted(c.saveFolder, 'readwrite', true)
+          ? c.saveFolder : c.chooseSaveFolder())();
+        // Reserve the save's position on click, even if the picker or a previous write is still open.
+        const writing = Promise.allSettled([folderSaves.get(session.id), destination]).then(async ([, result]) => {
+          if (result.status === 'rejected') throw result.reason;
+          const dir = result.value;
+          if (!dir) return;   // picker closed
+          const data = await snapshot();
+          await writeFile(dir, name, JSON.stringify(data, null, 2));
+          setError(null);
+          setDone(`Saved ${name} in “${dir.name}”.`);
+        });
+        folderSaves.set(session.id, writing);
+        try { await writing; } finally {
+          if (folderSaves.get(session.id) === writing) folderSaves.delete(session.id);
+        }
         return;
       }
       const data = await snapshot();

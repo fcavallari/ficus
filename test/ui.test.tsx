@@ -305,6 +305,61 @@ test('closing the folder picker saves nothing and reports nothing', async () => 
   expect(screen.queryByText(/^Saved /)).not.toBeInTheDocument();
 });
 
+test.each([
+  { first: 'closes', secondButton: 'Export session' },
+  { first: 'fails', secondButton: 'Save session' },
+] as const)('a queued folder save from $secondButton leaves the newest backup on disk after the first write $first', async ({ first, secondButton }) => {
+  const dir = fakeFolder('cases');
+  folderBrowser(dir);
+  folderMemory.dir = dir;
+  const getFileHandle = dir.getFileHandle;
+  let releaseFirst!: () => void;
+  let firstClosing!: () => void;
+  const release = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const closing = new Promise<void>(resolve => { firstClosing = resolve; });
+  const writes = vi.spyOn(dir, 'getFileHandle').mockImplementationOnce(async (...args) => {
+    const entry = await getFileHandle(...args);
+    return {
+      ...entry,
+      createWritable: async () => {
+        const stream = await entry.createWritable();
+        return { ...stream, close: async () => {
+          firstClosing();
+          await release;
+          if (first === 'fails') throw new Error('first folder close failed');
+          await stream.close();
+        } };
+      },
+    };
+  });
+  const store = await openStore();
+  await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  await waitFor(() => { expect(ctx.saveFolder).toBe(dir); });
+  const procId = firstProc();
+  const fileName = saveFileName(ctx.session!);
+
+  try {
+    await act(async () => { await ctx.setVerdict(procId, 'confirmed', 'older note'); });
+    await user.click(screen.getByRole('button', { name: 'Save session' }));
+    await closing;
+    await act(async () => { await ctx.setNote(procId, 'newer note', ctx.active!); });
+
+    if (secondButton === 'Export session') await user.click(screen.getByRole('tab', { name: 'Suspicious' }));
+    await user.click(screen.getByRole('button', { name: secondButton }));
+    await store.readSession(ctx.session!.id);
+    expect(dir.queryPermission).toHaveBeenCalledTimes(2); // Both acquired permission while handling their click.
+    expect(writes).toHaveBeenCalledOnce();
+  } finally { releaseFirst(); }
+
+  await waitFor(() => {
+    expect(writes).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(dir.files[fileName]!.text).verdicts).toMatchObject([{ procKey: procId, note: 'newer note' }]);
+  });
+  expect(await screen.findByText(`Saved ${fileName} in “cases”.`)).toBeInTheDocument();
+  expect(screen.queryByText('first folder close failed')).not.toBeInTheDocument();
+});
+
 test('beside Save session, a warning says the file holds command lines until redaction is ticked on the Confirmed tab', async () => {
   render(<App />);
   await newSession('lab');
