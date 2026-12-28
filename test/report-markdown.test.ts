@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import { buildModel } from '../src/model/builder';
-import { reportMarkdown, text } from '../src/report/markdown';
+import { code, reportMarkdown, text } from '../src/report/markdown';
 import { buildReport, type Report, type ReportRow } from '../src/report/report';
 import { readLines } from './fixtures';
 import { children, world } from './group-fixture';
@@ -18,6 +18,20 @@ const USER = '## Marked by the user, not flagged by the rules';
 test('snapshot of the lab report', () => {
   const r = build({ verdicts: [verdict('fp', procByPid(m, 7006).id, 'confirmed', 'asked for my password'), verdict('fp', procByPid(m, 7001).id, 'benign')] });
   expect(reportMarkdown(r)).toMatchSnapshot();
+});
+
+test('renders a row with 65,000 findings', () => {
+  const report = build();
+  const row = allRows(report).find(r => r.findings.length > 0)!;
+  const finding = row.findings[0]!;
+  row.findings = Array.from({ length: 65_000 }, () => ({ ...finding, evidence: 'large row marker' }));
+
+  expect(reportMarkdown(report).match(/large row marker/g)).toHaveLength(row.findings.length);
+});
+
+test('formats a long argument with many separate backtick runs', () => {
+  const value = 'a`'.repeat(150_000) + 'b';
+  expect(code(value)).toBe('``' + value + '``');
 });
 
 test('the Markdown agrees with the JSON: every row under its own section', () => {

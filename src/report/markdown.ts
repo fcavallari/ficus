@@ -16,7 +16,8 @@ export function text(s: string): string {
 /** An inline code span that holds `s` whatever backticks it contains; newlines are shown as ⏎. */
 export function code(s: string): string {
   const v = s.replace(/\r?\n|\r/g, '⏎');
-  const longest = Math.max(0, ...(v.match(/`+/g) ?? []).map(r => r.length));
+  let longest = 0;
+  for (const match of v.matchAll(/`+/g)) longest = Math.max(longest, match[0].length);
   const fence = '`'.repeat(longest + 1);
   const pad = v.startsWith('`') || v.endsWith('`') ? ' ' : '';
   return `${fence}${pad}${v}${pad}${fence}`;
@@ -137,7 +138,7 @@ export function reportMarkdown(r: Report): string {
   if (s.rows === 0) out.push('No flagged rows.', '');
 
   out.push('## Captures', '');
-  for (const c of r.captures) out.push(...captureLines(c));
+  for (const c of r.captures) for (const line of captureLines(c)) out.push(line);
   out.push('');
 
   const rows = r.captures.flatMap(c => (c.rows ?? []).map(x => ({ x, file: c.fileName })));
@@ -145,12 +146,12 @@ export function reportMarkdown(r: Report): string {
     const these = rows.filter(e => e.x.severity === sev).sort((p, q) => p.x.n - q.x.n);
     if (these.length === 0) continue;
     out.push(`## ${SEV_WORD[sev]}`, '');
-    for (const e of these) out.push(...row(e.x, e.file));
+    for (const e of these) for (const line of row(e.x, e.file)) out.push(line);
   }
   const marked = r.captures.flatMap(c => (c.userMarked ?? []).map(x => ({ x, file: c.fileName })));
   if (marked.length > 0) {
     out.push(`## ${USER_SECTION}`, '');
-    for (const e of marked) out.push(...row(e.x, e.file));
+    for (const e of marked) for (const line of row(e.x, e.file)) out.push(line);
   }
   const stale = missing.filter(c => (c.notLoaded ?? []).length > 0);
   if (missing.length > 0) {
