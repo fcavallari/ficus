@@ -108,6 +108,20 @@ test('names a capture that is not loaded before the capture list', () => {
   expect(md).toContain('## Captures not loaded');
 });
 
+test('shows the saved process key beside each same-name note for an unloaded capture', () => {
+  const snapshot = { name: 'helper', path: '/tmp/helper' };
+  const md = reportMarkdown(build({ capRecs: [gone], loaded: new Map(), verdicts: [
+    verdict('gone', '800:1', 'confirmed', 'Unexpected launch', snapshot),
+    verdict('gone', '800:2', 'benign', 'Expected relaunch', snapshot),
+  ] }));
+
+  const notes = md.split('## Captures not loaded\n')[1]!.trim().split('\n');
+  expect(notes).toEqual([
+    '- `gone.jsonl`: **helper** (process `800:1`) `/tmp/helper`. User\'s verdict: Suspicious, note: “Unexpected launch”',
+    '- `gone.jsonl`: **helper** (process `800:2`) `/tmp/helper`. User\'s verdict: Benign, note: “Expected relaunch”',
+  ]);
+});
+
 test('redacted Markdown holds no secret: loaded, not loaded, and cut in half', () => {
   const over = { capRecs: [...input().capRecs, gone],
     verdicts: [verdict('gone', 'p1', 'confirmed', '', { args: ['dscl', '.', '-authonly', 'labuser', 'labpass-not-real'] })] };

@@ -161,7 +161,7 @@ export function reportMarkdown(r: Report): string {
         const cmd = v.snapshot.args ? code(fmtArgs(v.snapshot.args)) : v.snapshot.path ? code(v.snapshot.path) : '';
         const rules = v.snapshot.ruleIds.length > 0 ? `, rules: ${v.snapshot.ruleIds.map(text).join(', ')}` : '';
         const sev = v.snapshot.severity ? `, ${SEV_WORD[v.snapshot.severity].toLowerCase()}` : '';
-        out.push(`- ${code(c.fileName)}: **${text(v.snapshot.name)}**${cmd ? ` ${cmd}` : ''}${sev}${rules}. User's verdict: ${VERDICT_WORD[v.status]}${v.note ? `, note: “${text(v.note)}”` : ''}`);
+        out.push(`- ${code(c.fileName)}: **${text(v.snapshot.name)}** (process ${code(v.procKey)})${cmd ? ` ${cmd}` : ''}${sev}${rules}. User's verdict: ${VERDICT_WORD[v.status]}${v.note ? `, note: “${text(v.note)}”` : ''}`);
       }
     }
     out.push('');
