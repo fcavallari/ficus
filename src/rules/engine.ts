@@ -1,4 +1,4 @@
-import { ancestry } from '../model/relations';
+import { childrenIndex } from '../model/relations';
 import type { CaptureModel, Image, ProcId, Process } from '../model/types';
 import { basename, timeMs } from '../model/util';
 import { groupQueue } from './group';
@@ -49,6 +49,24 @@ function finding(rule: Rule, res: MatchResult, imgIndex: number | null, persiste
 function lastExecImage(p: Process): Image | undefined {
   for (let i = p.images.length - 1; i >= 0; i--) if (!p.images[i]!.inherited && p.images[i]!.path !== null) return p.images[i];
   return undefined;
+}
+
+function flaggedDescendants(m: CaptureModel, sources: ReadonlySet<ProcId>): Set<ProcId> {
+  const descendants = new Set<ProcId>();
+  if (sources.size === 0) return descendants;
+  const children = childrenIndex(m, 'original');
+  for (const source of sources) {
+    const stack = [source];
+    while (stack.length > 0) {
+      for (const child of children.get(stack.pop()!) ?? []) {
+        // A cycle does not make a process its own ancestor. Each other source already starts a traversal.
+        if (child === source || descendants.has(child)) continue;
+        descendants.add(child);
+        if (!sources.has(child)) stack.push(child);
+      }
+    }
+  }
+  return descendants;
 }
 
 export function analyze(m: CaptureModel, rules: Rule[] = RULES): Analysis {
@@ -117,7 +135,7 @@ export function analyze(m: CaptureModel, rules: Rule[] = RULES): Analysis {
       if (h.f.severity !== 'low' && h.chainable) chainSources.add(id);
     }
   }
-  const inChain = (id: ProcId): boolean => ancestry(m, id, 'original').some(a => chainSources.has(a));
+  const inChain = flaggedDescendants(m, chainSources);
 
   // 4. Recon bursts: per original parent, any 60 s window holding 3 or more different recon tools; all its members count.
   const reconByParent = new Map<ProcId, { id: ProcId; tool: string; ms: number }[]>();
@@ -159,7 +177,7 @@ export function analyze(m: CaptureModel, rules: Rule[] = RULES): Analysis {
   const findings = new Map<ProcId, Finding[]>();
   const contextOnly = new Map<ProcId, Finding[]>();
   for (const [id, list] of hits) {
-    const chain = inChain(id);
+    const chain = inChain.has(id);
     if (!flagged.has(id) && !chain && !burst.has(id)) {
       contextOnly.set(id, ordered(list));
       continue;
