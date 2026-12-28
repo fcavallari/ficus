@@ -1703,6 +1703,49 @@ test('discarding a failed note keeps export blocked by a failed verdict for the 
   await expect(ctx.prepareExport(sid)(async () => undefined)).rejects.toThrow(/unsaved edits/);
 });
 
+test.each([
+  { otherFailure: false, result: 'exports the saved note' },
+  { otherFailure: true, result: 'still blocks export for a failed verdict' },
+])('discarding an unloaded capture’s failed note $result', async ({ otherFailure }) => {
+  const store = await openStore();
+  const sid = await openWith(store, 300_000);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  const fingerprint = ctx.active!;
+  await act(async () => { await ctx.setVerdict(id, 'confirmed', 'saved note'); });
+  const write = vi.spyOn(store, 'setVerdict').mockRejectedValueOnce(new Error('note write failed'));
+  await act(async () => {
+    expect(await ctx.setNote(id, 'failed draft', fingerprint, sid)).toBe(false);
+    if (otherFailure) {
+      write.mockRejectedValueOnce(new Error('status write failed'));
+      await ctx.setVerdict(id, 'benign');
+    }
+  });
+  await drop('synthetic-lab-3.jsonl');
+  expect(ctx.captures.has(fingerprint)).toBe(false);
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  write.mockClear();
+
+  const save = screen.getByRole('button', { name: 'Save session' });
+  await user.click(save);
+  expect(await screen.findByText(/Export blocked.*note write failed/i)).toBeInTheDocument();
+  const notes = screen.getByRole('list', { name: 'Failed notes in unloaded captures' });
+  expect(notes).toHaveTextContent('synthetic-lab.jsonl');
+  await user.click(within(notes).getByRole('button', { name: /^Discard failed note for/ }));
+  await waitFor(() => expect(notes).not.toBeInTheDocument());
+  await user.click(save);
+
+  if (otherFailure) {
+    expect(await screen.findByText(/Export blocked.*status write failed/i)).toBeInTheDocument();
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+  } else {
+    await waitFor(() => expect(URL.createObjectURL).toHaveBeenCalledOnce());
+    const exported = JSON.parse(await readBlob(vi.mocked(URL.createObjectURL).mock.calls[0]![0] as Blob));
+    expect(exported.verdicts).toMatchObject([{ procKey: id, status: 'confirmed', note: 'saved note' }]);
+  }
+  expect(write).not.toHaveBeenCalled();
+});
+
 test('export flushes a note still waiting for its debounce', async () => {
   await openWith(await openStore());
   await drop('synthetic-lab.jsonl');
@@ -2756,11 +2799,11 @@ async function savedCopyThatDiffers() {
     snapshot: { name: 'osascript', path: null, args: null, ruleIds: [], severity: null, startTime: null } };
   await store.setVerdict(v);
   const out = await exportSession(store, s.id, { includeEnv: false });
-  const file = { ...out, verdicts: [{ ...out.verdicts[0]!, status: 'benign', note: 'from the file' }] };
+  const file = { ...out, verdicts: [{ ...out.verdicts[0]!, status: 'benign' as const, note: 'from the file' }] };
   const dir = fakeFolder('cases', { [saveFileName(s)]: { text: JSON.stringify(file), lastModified: Date.now() + 60_000 } });
   folderBrowser(dir);
   folderMemory.dir = dir;
-  return { store, s, dir };
+  return { store, s, dir, file };
 }
 
 test('opening a session finds a different saved copy in the save folder and offers to reimport it', async () => {
@@ -2828,7 +2871,7 @@ test('reimport keeps a note saved by another tab after the prompt appeared', asy
 });
 
 test('a stale reimport offer opens local data when it now matches the backup', async () => {
-  const { store, s } = await savedCopyThatDiffers();
+  const { store, s, file } = await savedCopyThatDiffers();
   render(<App />);
   await user.click(await screen.findByRole('button', { name: 'lab' }));
   const offer = await screen.findByRole('region', { name: 'Saved copy of lab' });
@@ -2836,11 +2879,57 @@ test('a stale reimport offer opens local data when it now matches the backup', a
   const editor = await openStore();
   const [current] = await editor.listVerdicts(s.id);
   const snapshot = { ...current!.snapshot, args: ['osascript', 'local argument'] };
-  await editor.setVerdict({ ...current!, status: 'benign', note: 'from the file', snapshot });
+  await editor.replaceAll(s.id, file.captures, [{ ...file.verdicts[0]!, snapshot }], file.routine);
 
   await user.click(within(offer).getByRole('button', { name: 'Reimport and open' }));
   expect(await screen.findByRole('heading', { level: 1, name: 'lab' })).toBeInTheDocument();
   expect(await store.listVerdicts(s.id)).toMatchObject([{ snapshot }]);
+});
+
+test('Home offers a backup with an explicit clear and Reload keeps it after merging an exec chain', async () => {
+  const store = await openStore();
+  const session = await store.createSession('lab');
+  const name = 'synthetic-lab.jsonl';
+  const process = (pidversion: number) => ({ audit_token: { pid: 800, pidversion }, executable: { path: '/bin/zsh' } });
+  const beforeExec = process(1);
+  const afterExec = process(2);
+  const record = (machTime: number, emitter: object, event: object) => JSON.stringify({
+    telemetry_version: '1', mach_time: machTime, process: emitter, event,
+  }) + '\n';
+  const write = { write: { target: { path: '/tmp/output' } } };
+  const initial = record(200, beforeExec, write) + record(300, afterExec, write);
+  const cap = await loadCapture(new NodeFile([initial], name));
+  const { fingerprint, size, contentHash } = cap;
+  await store.upsertCapture({ sessionId: session.id, fingerprint, fileName: name, size, contentHash,
+    events: 2, processes: 2, flagged: cap.analysis.queue.length, added: session.created });
+  await store.setVerdict(seedVerdict(session.id, fingerprint, '800:1', 'confirmed', 'First image'));
+  const local = (await store.readSession(session.id))!;
+  await store.setVerdict(seedVerdict(session.id, fingerprint, '800:2', 'confirmed', ''));
+  const { verdict: cleared } = await store.setVerdict(seedVerdict(session.id, fingerprint, '800:2', 'unreviewed', ''), undefined, 'status');
+  const backup = await exportSession(store, session.id, { includeEnv: false });
+  await store.replaceAll(session.id, local.captures, local.verdicts, local.routine);
+
+  const dir = fakeFolder('cases', { [saveFileName(session)]: { text: JSON.stringify(backup), lastModified: Date.now() } });
+  folderBrowser(dir);
+  folderMemory.dir = dir;
+  const handle = fileHandle(name);
+  handle.getFile.mockResolvedValue(new NodeFile([initial + record(100, beforeExec, { exec: { target: afterExec } })], name) as unknown as File);
+  handleBrowser([handle]);
+  captureFileMemory.set(`${session.id}|${fingerprint}`, handle);
+  runLoadMock.mockImplementation((input, progress, _signal, previous) => loadCapture(input, progress, previous));
+
+  render(<App store={store} />);
+  await user.click(await screen.findByRole('button', { name: 'lab' }));
+  const offer = await screen.findByRole('region', { name: 'Saved copy of lab' });
+  await user.click(within(offer).getByRole('button', { name: 'Reimport and open' }));
+  await screen.findByRole('heading', { level: 1, name: 'lab' });
+  expect(await store.listVerdicts(session.id)).toMatchObject([{ procKey: '800:1', status: 'confirmed' }, cleared]);
+
+  await user.click(await screen.findByRole('button', { name: 'Reload all captures' }));
+  await headerShows('3 events');
+  expect(await store.listVerdicts(session.id)).toMatchObject([
+    { procKey: '800:1', status: 'unreviewed', statusUpdated: cleared.statusUpdated, note: 'First image' },
+  ]);
 });
 
 test.each(['addition', 'removal'] as const)('reimport warns when a routine mark %s is newer than the backup', async change => {

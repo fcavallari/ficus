@@ -286,6 +286,35 @@ test('only the first mismatch per image is kept', () => {
   ]);
   expect(m.processes.get('100:1000')!.credMismatches!.map(c => c.seq)).toEqual([1]);
 });
+
+test('a long exec chain keeps the first mismatch per image in observation order', () => {
+  const execs = 16_000;
+  const time = '2026-01-01T00:00:01Z';
+  function* records() {
+    for (let i = 0; i < execs; i++) {
+      const emitter = cred(100, { pidversion: 1000 + i, egid: i === 0 ? 20 : 21 });
+      const target = procObj(cred(100, { pidversion: 1001 + i, euid: 502 }), '/bin/zsh');
+      yield line({ seq: i + 1, time, proc: emitter, event: { exec: { target } } });
+    }
+    yield line({ seq: execs + 1, time, proc: cred(100, { pidversion: 1000 + execs, egid: 21 }), event: { exit: {} } });
+    // A late fork record can report a mismatch against image zero after later images have been recorded.
+    for (let i = 0; i < 2; i++) {
+      const child = procObj(cred(100, { euid: 503 + i }), '/bin/zsh');
+      yield line({ seq: execs + 2 + i, time, proc: cred(200, { euid: 505 }), event: { fork: { child } } });
+    }
+  }
+
+  const m = buildModel(records());
+  const child = m.processes.get('100:1000')!;
+  expect(child.images).toHaveLength(execs + 1);
+  const mismatches = child.credMismatches!;
+  expect(mismatches).toHaveLength(execs + 1);
+  expect(mismatches.slice(0, execs).map(c => [c.imgIndex, c.seq, c.euid, c.egid])).toEqual(
+    Array.from({ length: execs }, (_, i) => [i + 1, i + 1, 502, 20]),
+  );
+  expect(mismatches.at(-1)).toMatchObject({ imgIndex: 0, seq: execs + 2, euid: 503 });
+  expect(m.processes.get('200:2000')!.credMismatches).toMatchObject([{ imgIndex: 0, seq: execs + 2, euid: 505 }]);
+});
 test('the emitter of an exec is recorded against the image it ran before the exec', () => {
   // An unsigned /tmp/evil already at euid 0 execs /bin/ps: its mismatch belongs to evil, not to ps.
   const m = buildModel([line({

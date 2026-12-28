@@ -88,7 +88,10 @@ function haystackOf(m: CaptureModel, id: ProcId): string {
   if (h === undefined) {
     const p = m.processes.get(id);
     const parts: (string | null)[] = [displayName(m, id), p ? `pid ${p.pid}` : null];
-    for (const i of p?.images ?? []) parts.push(i.path, i.signingId, i.teamId, i.script, ...(i.args ?? []));
+    for (const i of p?.images ?? []) {
+      parts.push(i.path, i.signingId, i.teamId, i.script);
+      for (const arg of i.args ?? []) parts.push(arg);
+    }
     h = parts.filter(Boolean).join('\n').toLowerCase();
     cache.set(id, h);
   }

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import { runLoad } from '../ingest/run';
 import type { LoadedCapture } from '../ingest/load';
 import { displayName } from '../model/relations';
@@ -21,6 +21,9 @@ export type View = 'triage' | 'tree' | 'timeline' | 'confirmed';
 export interface Progress { fileName: string; bytes: number; total: number }
 type CaptureSource = () => Promise<Sourced[]>;
 type CaptureLoad = Sourced & { reloadFingerprint?: string };
+type FailedNote = Pick<Verdict, 'sessionId' | 'fingerprint' | 'procKey'> & { name: string };
+interface EditField { key: string; note?: FailedNote }
+interface FailedEdit { error: Error; note?: FailedNote }
 /** The last saved verdict toggle and the statuses Undo will restore. */
 export interface LastVerdict {
   procKey: string; fingerprint: string; from: GroupVerdictStatus; to: Status; name: string;
@@ -67,6 +70,8 @@ export interface SessionCtx {
   allVerdicts: Verdict[];
   /** Binds an export to this visit and reads its snapshot after earlier edits are saved. */
   prepareExport(sessionId: string): <T>(read: () => Promise<T>) => Promise<T>;
+  unloadedFailedNotes: readonly FailedNote[];
+  discardUnloadedNote(note: FailedNote): Promise<void>;
   /** Registers the open note's flush so exports include text still waiting on the debounce. */
   registerNoteFlush(flush: () => void): () => void;
   /** procKey → verdict, for the active capture. */
@@ -226,7 +231,8 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   /** Queues survive navigation. Keep closed sessions here only while they have writes to finish. */
   const pendingEdits = useRef(new Map<string, SessionVerdicts>());
   /** A failed edit keeps exports blocked until it is saved or discarded. */
-  const failedEdits = useRef(new Map<string, Map<string, Error>>());
+  const failedEdits = useRef(new Map<string, Map<string, FailedEdit>>());
+  const [, refreshFailedNotes] = useReducer(n => n + 1, 0);
   const noteFlush = useRef<(() => void) | null>(null);
   const sessionMutations = useRef(new Map<string, Promise<void>>());
   const latest = useRef({ session, capRecs, captures, active, allVerdicts, routine, captureFiles });
@@ -247,16 +253,16 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   }, []);
 
   const queueEdit = useCallback((
-    id: string, state: SessionVerdicts, fields: string[], write: (signal: AbortSignal) => Promise<void>,
+    id: string, state: SessionVerdicts, fields: EditField[], write: (signal: AbortSignal) => Promise<void>,
     settle?: (error: Error | null) => void,
   ): Promise<Error | null> => enqueue(id, state, async () => {
     let error: Error | null = null;
     try { await withStoreDeadline(write); } catch (e) { error = e instanceof Error ? e : new Error(String(e)); }
     // A stale Undo is discarded, so it adds no unsaved edit that should block export.
     if (!(error instanceof VerdictRevisionChanged)) {
-      const failures = failedEdits.current.get(id) ?? new Map<string, Error>();
-      for (const key of fields) {
-        if (error) failures.set(key, error);
+      const failures = failedEdits.current.get(id) ?? new Map<string, FailedEdit>();
+      for (const { key, note } of fields) {
+        if (error) failures.set(key, { error, note });
         else failures.delete(key);
       }
       if (failures.size > 0) failedEdits.current.set(id, failures);
@@ -265,6 +271,19 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     settle?.(error);
     return error;
   }), [enqueue]);
+
+  const discardUnloadedNote = useCallback(async ({ sessionId: id, fingerprint, procKey }: FailedNote) => {
+    const state = verdictState.current;
+    if (sessionId.current !== id || !state || sessionMutations.current.has(id) ||
+        state.reloading === fingerprint || latest.current.captures.has(fingerprint)) return;
+    const key = verdictEditKey(storedVerdictKey({ fingerprint, procKey }), 'note');
+    await enqueue(id, state, async () => {
+      const failures = failedEdits.current.get(id);
+      if (!failures?.delete(key)) return;
+      if (failures.size === 0) failedEdits.current.delete(id);
+      if (sessionId.current === id) refreshFailedNotes();
+    });
+  }, [enqueue]);
 
   const registerNoteFlush = useCallback((flush: () => void) => {
     noteFlush.current = flush;
@@ -284,7 +303,10 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       return enqueue(id, state, async () => {
         if (!current()) throw canceled();
         const failure = failedEdits.current.get(id)?.values().next().value;
-        if (failure) throw new Error(`Export blocked by unsaved edits. Retry the edit or discard a failed note before exporting. ${failure.message}`);
+        if (failure) {
+          const hint = failure.note ? 'Retry the note edit or discard it' : 'Retry the failed edit';
+          throw new Error(`Export blocked by unsaved edits. ${hint} before exporting. ${failure.error.message}`);
+        }
         const result = await withStoreDeadline(read);
         if (!current()) throw canceled();
         return result;
@@ -465,18 +487,19 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
           const failures = failedEdits.current.get(sid);
           if (failures) {
             const prefix = `verdict:${cap.fingerprint}|`;
-            const moved: [string, Error][] = [];
-            for (const [key, error] of failures) {
+            const moved: [string, FailedEdit][] = [];
+            for (const [key, failure] of failures) {
               if (!key.startsWith(prefix)) continue;
-              if (error instanceof CaptureRevisionChanged) { failures.delete(key); continue; }
+              if (failure.error instanceof CaptureRevisionChanged) { failures.delete(key); continue; }
               const fieldStart = key.lastIndexOf(':');
               const oldKey = key.slice(prefix.length, fieldStart);
               const newKey = resolveKey(oldKey);
               if (newKey === null || newKey === oldKey) continue;
               failures.delete(key);
-              moved.push([`${prefix}${newKey}${key.slice(fieldStart)}`, error]);
+              const note = failure.note && { ...failure.note, procKey: newKey };
+              moved.push([`${prefix}${newKey}${key.slice(fieldStart)}`, { ...failure, note }]);
             }
-            for (const [key, error] of moved) failures.set(key, error);
+            for (const [key, failure] of moved) failures.set(key, failure);
             if (failures.size === 0) failedEdits.current.delete(sid);
           }
           if (verdictState.current === state) setAllVerdicts(state.latest);
@@ -724,7 +747,10 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     const batch = [...edits.values()];
     state.latest = [...state.latest.filter(v => !edits.has(storedVerdictKey(v))), ...batch];
     const changed: VerdictField[] = field === 'both' ? ['status', 'note'] : [field];
-    const fields = [...edits.keys()].flatMap(key => changed.map(name => verdictEditKey(key, name)));
+    const fields = [...edits].flatMap(([key, verdict]) => changed.map(field => ({
+      key: verdictEditKey(key, field),
+      note: field === 'note' ? { sessionId: s.id, fingerprint: fp, procKey: verdict.procKey, name: verdict.snapshot.name } : undefined,
+    })));
     const revision = cap ?? capRecs.find(r => r.fingerprint === fp);
     const capture = revision?.contentHash === undefined ? undefined : { size: revision.size, contentHash: revision.contentHash };
     let written: VerdictWrite[] = [];
@@ -850,7 +876,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     }
     if (warn.length > 0 && !window.confirm(`${warn.join(' ')} Mark it anyway?`)) return false;
     const rec: RoutineRec = { sessionId: sid, programKey: key, label: name, added: now() };
-    const error = await queueEdit(sid, state, [`routine:${key}`], signal => store.addRoutine(rec, signal), error => {
+    const error = await queueEdit(sid, state, [{ key: `routine:${key}` }], signal => store.addRoutine(rec, signal), error => {
       if (!error) publishRoutineChange(sid, key, rec);
     });
     if (error) { report('Could not save the routine mark', error); return false; }
@@ -861,7 +887,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     const sid = sessionId.current;
     const state = verdictState.current;
     if (!sid || !state || sessionMutations.current.has(sid)) return;
-    const error = await queueEdit(sid, state, [`routine:${key}`], signal => store.removeRoutine(sid, key, signal), error => {
+    const error = await queueEdit(sid, state, [{ key: `routine:${key}` }], signal => store.removeRoutine(sid, key, signal), error => {
       if (!error) publishRoutineChange(sid, key, null);
     });
     if (error) { report('Could not remove the routine mark', error); return; }
@@ -869,10 +895,16 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
 
   const dismissStoreError = useCallback(() => { setStoreError(null); }, []);
 
+  const unloadedFailedNotes: FailedNote[] = [];
+  const failures = session ? failedEdits.current.get(session.id) : undefined;
+  for (const { note } of failures?.values() ?? []) {
+    if (note && !captures.has(note.fingerprint)) unloadedFailedNotes.push(note);
+  }
   const value: SessionCtx = {
     store, sessions, sessionsLoaded, captureCounts, persisted, storeError, dismissStoreError, createSession, renameSession, deleteSession, importSessionFile,
     reimportSession: reimport, saveFolder, chooseSaveFolder,
-    session, capRecs, captures, active, capture, view, allVerdicts, prepareExport, registerNoteFlush, verdicts, routine, routineKeys, triage,
+    session, capRecs, captures, active, capture, view, allVerdicts, prepareExport, unloadedFailedNotes, discardUnloadedNote,
+    registerNoteFlush, verdicts, routine, routineKeys, triage,
     triageOrigin, returnToTriage, lastVerdict, undoLastVerdict,
     selected, selectedItem, focusId: focus?.id ?? null, focusNonce: focus?.n ?? 0, triageFilters, updateTriageFilters, progress, loadError, exportOpts, setExportOpts, openSession, closeSession, loadFiles, loadFilesFrom, captureFiles, reloadCaptures, setActive, setView: changeView,
     captureEditLocked: reloadCommit !== null && reloadCommit.state === verdictState.current && reloadCommit.fingerprint === active,

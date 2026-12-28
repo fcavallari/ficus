@@ -53,6 +53,7 @@ export class ModelBuilder {
   private processes = new Map<ProcId, Process>();
   private tokenIndex = new Map<string, ProcId>();
   private latestByPid = new Map<number, Process>();
+  private readonly mismatchImages = new WeakMap<Process, Set<number>>();
   private persistence: CaptureModel['persistence'] = [];
   /** Maps input record positions to launch-item IDs after replaying in event order. */
   readonly persistenceRecordIds = new Map<number, string>();
@@ -146,8 +147,14 @@ export class ModelBuilder {
   private noteIds(p: Process, info: ProcInfo, seq: number, time: string, imgIndex = p.images.length - 1): void {
     const ids = info.ids;
     if (ids === null || (ids.euid === ids.ruid && ids.egid === ids.rgid)) return;
-    const list = p.credMismatches ??= [];
-    if (!list.some(c => c.imgIndex === imgIndex)) list.push({ ...ids, seq, time, imgIndex });
+    let seen = this.mismatchImages.get(p);
+    if (!seen) {
+      seen = new Set();
+      this.mismatchImages.set(p, seen);
+    }
+    if (seen.has(imgIndex)) return;
+    seen.add(imgIndex);
+    (p.credMismatches ??= []).push({ ...ids, seq, time, imgIndex });
   }
 
   private apply(ev: NormEvent & { recordIndex: number }, lastLaunchRecord: ReadonlyMap<number, number>): void {
