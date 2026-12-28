@@ -20,6 +20,7 @@ import { App, SessionContext, SessionProvider, useSession, type SessionCtx } fro
 import { SessionScreen } from '../src/ui/SessionScreen';
 import { TreeView } from '../src/ui/TreeView';
 import { TriageView } from '../src/ui/TriageView';
+import { QueueList, type QueueRow } from '../src/ui/QueueList';
 import { DEFAULT_FILTERS, toggleStatus, type TriageFilters } from '../src/ui/triage-model';
 import { MITRE_NAMES } from '../src/rules/mitre';
 import { applyRoutine, keepReason, programKey } from '../src/session/routine';
@@ -2116,6 +2117,35 @@ function fakeLayout(height = 84): { scrollTo: ReturnType<typeof vi.fn>; restore(
     },
   };
 }
+
+test('the virtual Triage list keeps aria-activedescendant mounted after scrolling away', async () => {
+  const layout = fakeLayout(96);
+  try {
+    const cap = await loadFixture('synthetic-lab.jsonl');
+    const template = cap.analysis.queue[0]!;
+    const rows: QueueRow[] = Array.from({ length: 100 }, (_, i) => ({
+      item: { ...template, key: `row-${i}` }, name: `Process ${i}`, args: '',
+      pid: null, status: 'unreviewed', routine: false, routineKept: null,
+    }));
+    render(<QueueList rows={rows} selectedKey="row-0" onSelect={() => {}} />);
+    const list = screen.getByRole('listbox', { name: 'Flagged processes' });
+    const id = list.getAttribute('aria-activedescendant')!;
+    const selected = within(list).getByRole('option', { selected: true });
+    expect(selected).toHaveAttribute('id', id);
+
+    layout.scrollTo.mockClear();
+    list.scrollTop = 80 * 32;
+    fireEvent.scroll(list);
+    await waitFor(() => {
+      expect(within(list).getByText('Process 80')).toBeInTheDocument();
+      expect(within(list).queryByText('Process 1')).not.toBeInTheDocument();
+    });
+    expect(list).toHaveAttribute('aria-activedescendant', id);
+    expect(document.getElementById(id)).toBe(selected);
+    expect(list).toContainElement(selected);
+    expect(layout.scrollTo).not.toHaveBeenCalled();
+  } finally { layout.restore(); }
+});
 
 test('virtual list: arrow keys scroll the selection into view, and a stale target never fires on a later rows change', async () => {
   const layout = fakeLayout();

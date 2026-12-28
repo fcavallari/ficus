@@ -62,7 +62,10 @@ function Row({ row, selected, onSelect, style, showTip, hideTip }: {
 export function QueueList({ rows, selectedKey, onSelect }: {
   rows: QueueRow[]; selectedKey: string | null; onSelect(item: QueueItem): void;
 }) {
-  const { scroller, mode, v } = useVirtualRows(rows.length, ROW_H);
+  const selectedIndex = rows.findIndex(r => r.item.key === selectedKey);
+  const { scroller, mode, v } = useVirtualRows(rows.length, ROW_H, selectedIndex);
+  const virtualItems = mode === 'virtual' ? v.getVirtualItems() : [];
+  const selectedMounted = selectedIndex >= 0 && (mode === 'plain' || virtualItems.some(item => item.index === selectedIndex));
   const [tip, setTip] = useState<Tip | null>(null);
   // Only a cell that is actually cut short gets a tooltip; it opens under the cell, kept inside the window.
   const showTip: ShowTip = (el, text) => {
@@ -74,22 +77,20 @@ export function QueueList({ rows, selectedKey, onSelect }: {
 
   // Keep the selected row visible when keys move it.
   useEffect(() => {
-    if (selectedKey === null) return;
-    const i = rows.findIndex(r => r.item.key === selectedKey);
-    if (i < 0) return;
-    if (mode === 'virtual') v.scrollToIndex(i);
+    if (selectedIndex < 0) return;
+    if (mode === 'virtual') v.scrollToIndex(selectedIndex);
     else scroller.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' });
-  }, [selectedKey, mode]);
+  }, [selectedKey, selectedIndex, mode, v, scroller]);
 
   return (
     <>
     {/* Focusable, so the queue is a tab stop; the selected row is its active descendant. The keys work anywhere on
         the screen (see TriageView), and focus never moves into the rows, which the virtual list recycles. */}
     <div ref={scroller} role="listbox" aria-label="Flagged processes" className="qscroll" onScroll={hideTip} tabIndex={0}
-      aria-activedescendant={selectedKey !== null && rows.some(r => r.item.key === selectedKey) ? optionId(selectedKey) : undefined}>
+      aria-activedescendant={selectedKey !== null && selectedMounted ? optionId(selectedKey) : undefined}>
       {mode === 'virtual' && (
         <div style={{ height: v.getTotalSize(), position: 'relative' }}>
-          {v.getVirtualItems().map(vi => {
+          {virtualItems.map(vi => {
             const row = rows[vi.index]!;
             return <Row key={row.item.key} row={row} selected={row.item.key === selectedKey} onSelect={onSelect} showTip={showTip} hideTip={hideTip}
               style={{ position: 'absolute', top: 0, left: 0, right: 0, height: ROW_H, transform: `translateY(${vi.start}px)` }} />;
