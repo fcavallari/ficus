@@ -1,5 +1,6 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type { Severity } from '../rules/rules';
+import { statusRevision } from './verdict';
 
 export type Status = 'unreviewed' | 'confirmed' | 'benign';
 export type VerdictEdit = 'status' | 'note' | 'both';
@@ -96,13 +97,6 @@ const abortTransaction = (tx: { abort(): void }): void => {
 
 const sameCaptureRevision = (current: CaptureRevision | undefined, expected: CaptureRevision): boolean =>
   current?.size === expected.size && current.contentHash === expected.contentHash;
-
-function statusRevision(verdict: Verdict | undefined): string | null {
-  if (!verdict) return null;
-  if (verdict.statusUpdated !== undefined) return verdict.statusUpdated;
-  // Older rows record only the last edit. A reviewed status is the evidence of a status write.
-  return verdict.status === 'unreviewed' ? null : verdict.updated;
-}
 
 /** Start local revisions after the verdicts in a backup, even if its clock was ahead. */
 function importedRevision(updated: string, verdicts: readonly Verdict[]): string {

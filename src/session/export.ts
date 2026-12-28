@@ -4,6 +4,7 @@ import type { FileOp, Image } from '../model/types';
 import { basename } from '../model/util';
 import { isRiskyKey, keyPath, NO_IDENTITY } from './routine';
 import type { CaptureRec, RoutineRec, Session, Store, Verdict, VerdictSnapshot } from './store';
+import { statusRevision } from './verdict';
 
 export type ExportImage = Omit<Image, 'env'> & { env?: string[] | null };
 /**
@@ -186,14 +187,18 @@ export interface ExportDiff { same: boolean; file: DiffSide; stored: DiffSide; r
 export interface DiffSide { reviewed: number; routine: number }
 
 /**
- * Compares what a reimport would replace: capture fingerprints, each verdict's status and note, and routine marks.
+ * Compares capture fingerprints, verdicts and their status revisions, and routine marks.
  * Snapshots are left out, so a file saved with redacted arguments still counts as the same.
  */
 export function diffExport(data: SessionExport, captures: CaptureRec[], verdicts: Verdict[], routine: RoutineRec[]): ExportDiff {
   const key = (caps: { fingerprint: string }[], vs: Verdict[], rs: { programKey: string }[]): string => JSON.stringify([
     caps.map(c => c.fingerprint).sort(),
-    // Unreviewed with no note is the same as no verdict at all.
-    vs.filter(v => v.status !== 'unreviewed' || v.note !== '').map(v => [v.fingerprint, v.procKey, v.status, v.note].join('\u0000')).sort(),
+    vs.flatMap(v => {
+      const revision = statusRevision(v);
+      // Blank note-only rows add no review. An explicit clear can win a later exec-chain merge.
+      return v.status === 'unreviewed' && v.note === '' && revision === null
+        ? [] : [JSON.stringify([v.fingerprint, v.procKey, v.status, v.note, revision])];
+    }).sort(),
     rs.map(r => r.programKey).sort(),
   ]);
   const side = (vs: Verdict[], rs: RoutineRec[]): DiffSide => ({ reviewed: vs.filter(v => v.status !== 'unreviewed').length, routine: rs.length });

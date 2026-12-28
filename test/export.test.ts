@@ -211,6 +211,20 @@ test('diffExport: a file saved from this session is the same, even with redacted
   expect(diffExport({ ...out, routine: [] }, ...await rows()).same).toBe(false);
 });
 
+test('diffExport compares effective status revisions and ignores empty note-only rows', async () => {
+  const out = await exportSession(store, s.id, { includeEnv: false });
+  const [first, ...rest] = out.verdicts;
+  const changed = { ...first!, statusUpdated: '2099-01-01T00:00:00Z' };
+  const legacy = { ...first!, statusUpdated: undefined, updated: first!.statusUpdated! };
+  const empty = { ...first!, procKey: 'unused', status: 'unreviewed' as const, note: '', statusUpdated: null };
+  const compare = (verdicts: typeof out.verdicts) => diffExport(out, out.captures, verdicts, out.routine).same;
+
+  expect(compare([changed, ...rest])).toBe(false);
+  expect(compare([legacy, ...rest])).toBe(true);
+  expect(compare([...out.verdicts, empty])).toBe(true);
+  expect(compare([...out.verdicts, { ...empty, statusUpdated: changed.statusUpdated }])).toBe(false);
+});
+
 test('reimportSession replaces the session’s rows with the file’s and keeps its name; a bad file changes nothing', async () => {
   const out = await exportSession(store, s.id, { includeEnv: false });
   const edited = { ...out, verdicts: [{ ...out.verdicts[0]!, status: 'benign' as const }], routine: [] };
