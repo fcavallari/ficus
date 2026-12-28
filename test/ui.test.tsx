@@ -264,6 +264,31 @@ test('switching to a capture that is not loaded shows the re-add prompt instead 
   expect(demo.fingerprint).not.toBe('other-fp');
 });
 
+test('the capture picker distinguishes same-name files before and after reopening', async () => {
+  const sid = await openWith(await openStore());
+  const name = 'same-name.jsonl';
+  const file = (variant: LabName, fileName = name) => new NodeFile([labVariant(variant)!], fileName) as unknown as File;
+  runLoadMock.mockImplementation((input, progress, _signal, previous) => loadCapture(input, progress, previous));
+  await act(async () => { await ctx.loadFiles([
+    file('synthetic-lab-2.jsonl'), file('synthetic-lab-3.jsonl'), file('synthetic-lab-4.jsonl', 'unique.jsonl'),
+  ]); });
+
+  const picker = () => screen.getByRole('combobox', { name: 'Capture' });
+  const first = within(picker()).getByRole<HTMLOptionElement>('option', { name: `${name} (capture 1)` });
+  const second = within(picker()).getByRole<HTMLOptionElement>('option', { name: `${name} (capture 2)` });
+  expect(first.value).not.toBe(second.value);
+  expect(within(picker()).getByRole('option', { name: 'unique.jsonl' })).toBeInTheDocument();
+  await user.selectOptions(picker(), first);
+  expect(ctx.capture?.fingerprint).toBe(first.value);
+  await user.selectOptions(picker(), second);
+  expect(ctx.capture?.fingerprint).toBe(second.value);
+
+  act(() => { ctx.closeSession(); });
+  await act(async () => { await ctx.openSession(sid); });
+  expect(within(picker()).getByRole('option', { name: `${name} (capture 1) (not loaded)` })).toHaveValue(first.value);
+  expect(within(picker()).getByRole('option', { name: `${name} (capture 2) (not loaded)` })).toHaveValue(second.value);
+});
+
 test('Save session, beside the session name, downloads the session while triaging', async () => {
   render(<App />);
   await newSession('lab');
@@ -3700,6 +3725,31 @@ test('the Timeline activity strip describes the shown lanes in both flagged and 
   expectStripLabel();
   await user.selectOptions(show, 'all');
   expectStripLabel();
+});
+
+test('canceling a Timeline brush drag preserves the existing zoom', async () => {
+  await openWith(await openStore());
+  await drop('synthetic-lab.jsonl');
+  await user.click(screen.getByRole('tab', { name: 'Timeline' }));
+  await user.click(screen.getByRole('button', { name: 'Zoom in' }));
+  const strip = screen.getByRole('img', { name: /drag across the strip/i });
+  const zoom = () => strip.querySelector('.ov-win')?.outerHTML;
+  const before = zoom();
+  expect(strip.querySelector('.ov-win')).toBeInTheDocument();
+  const pointer = (type: string, clientX: number) =>
+    fireEvent(strip, new MouseEvent(type, { bubbles: true, clientX }));
+
+  pointer('pointerdown', 80);
+  pointer('pointermove', 240);
+  expect(strip.querySelector('.ov-brush')).toBeInTheDocument();
+  pointer('pointercancel', 240);
+  expect(strip.querySelector('.ov-brush')).not.toBeInTheDocument();
+  expect(zoom()).toBe(before);
+
+  pointer('pointerdown', 80);
+  pointer('pointermove', 240);
+  pointer('pointerup', 240);
+  expect(zoom()).not.toBe(before);
 });
 
 test('Timeline full range follows a growing capture and keeps an intentional zoom across Reload', async () => {
