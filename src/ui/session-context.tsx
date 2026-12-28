@@ -12,7 +12,7 @@ import { forgetCaptureFiles, handlesSupported, rememberCaptureFile, rememberedCa
 import { folderSupported, pickFolder, rememberedFolder, rememberFolder, type DirHandle } from '../session/folder';
 import { evictLru, MAX_LOADED_BYTES, touch } from '../session/lru';
 import { applyRoutine, isRiskyRoutine, NO_IDENTITY, programKey, routineImpact, type RoutineResult } from '../session/routine';
-import type { CaptureRec, RoutineRec, Session, Status, Store, Verdict } from '../session/store';
+import type { CaptureRec, RoutineRec, Session, Status, Store, Verdict, VerdictEdit } from '../session/store';
 import { fetchDevFixture } from './dev';
 import { DEFAULT_FILTERS, groupVerdictStatus, toggleStatus, type GroupVerdictStatus, type TriageFilters } from './triage-model';
 
@@ -169,7 +169,7 @@ function withStoreDeadline<T>(run: (signal: AbortSignal) => Promise<T>): Promise
 const now = (): string => new Date().toISOString();
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const storedVerdictKey = (v: Pick<Verdict, 'fingerprint' | 'procKey'>): string => `${v.fingerprint}|${v.procKey}`;
-type VerdictField = 'status' | 'note';
+type VerdictField = Exclude<VerdictEdit, 'both'>;
 const verdictEditKey = (key: string, field: VerdictField): string => `verdict:${key}:${field}`;
 
 interface SessionVerdicts {
@@ -586,7 +586,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
 
   /** Derives the whole edit from the latest queued verdicts before writing any of it. */
   const save = useCallback((
-    procIds: readonly ProcId[], fingerprint: string | undefined, field: VerdictField | 'both',
+    procIds: readonly ProcId[], fingerprint: string | undefined, field: VerdictEdit,
     change: (prev: Verdict | undefined, procId: ProcId) => { status: Status; note: string },
   ): Promise<Error | null> | undefined => {
     const { session: s, active, captures: caps } = latest.current;
@@ -623,20 +623,12 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     const changed: VerdictField[] = field === 'both' ? ['status', 'note'] : [field];
     const fields = [...edits.keys()].flatMap(key => changed.map(name => verdictEditKey(key, name)));
     let written: Verdict[] = [];
-    return queueEdit(s.id, state, fields, signal => {
-      // An unchanged field comes from the committed row. A failed status edit must not ride along with a later note.
-      written = batch.flatMap(v => {
-        const saved = state.stored.get(storedVerdictKey(v));
-        // Returning to the committed note resolves only its failure and needs no write.
-        if (field === 'note' && v.note === (saved?.note ?? '')) return [];
-        return [{
-          ...v,
-          status: field === 'note' ? saved?.status ?? 'unreviewed' : v.status,
-          note: field === 'status' ? saved?.note ?? '' : v.note,
-        }];
-      });
-      if (written.length === 0) return Promise.resolve();
-      return written.length === 1 ? store.setVerdict(written[0]!, signal) : store.setVerdicts(written, signal);
+    return queueEdit(s.id, state, fields, async signal => {
+      // Discarding a draft keeps the saved state, including any changes another tab made.
+      if (field === 'note' && batch.every(v => v.note === (state.stored.get(storedVerdictKey(v))?.note ?? ''))) return;
+      written = batch.length === 1
+        ? [await store.setVerdict(batch[0]!, signal, field)]
+        : await store.setVerdicts(batch, signal, field);
     }, error => {
       if (!error) for (const v of written) state.stored.set(storedVerdictKey(v), v);
       state.latest = state.latest.flatMap(v => {

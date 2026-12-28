@@ -20,6 +20,7 @@ import { App, SessionContext, SessionProvider, useSession, type SessionCtx } fro
 import { SessionScreen } from '../src/ui/SessionScreen';
 import { TreeView } from '../src/ui/TreeView';
 import { TriageView } from '../src/ui/TriageView';
+import { QueueList, type QueueRow } from '../src/ui/QueueList';
 import { DEFAULT_FILTERS, toggleStatus, type TriageFilters } from '../src/ui/triage-model';
 import { MITRE_NAMES } from '../src/rules/mitre';
 import { applyRoutine, keepReason, programKey } from '../src/session/routine';
@@ -27,7 +28,7 @@ import { analyze } from '../src/rules/engine';
 import { procByPid, queued } from './helpers';
 import { apple, capture, img as synthImg, persistenceItem, proc } from './synth';
 import { StoreErrorBanner } from '../src/ui/StoreErrorBanner';
-import { openStore, type CaptureRec, type Status, type Store, type Verdict } from '../src/session/store';
+import { openStore, type CaptureRec, type Status, type Store, type Verdict, type VerdictEdit } from '../src/session/store';
 import { fixture, type FixtureName } from './fixtures';
 import { exportSession, saveFileName } from '../src/session/export';
 import type { DirHandle } from '../src/session/folder';
@@ -303,6 +304,61 @@ test('closing the folder picker saves nothing and reports nothing', async () => 
   await user.click(await screen.findByRole('button', { name: 'Save session' }));
   expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   expect(screen.queryByText(/^Saved /)).not.toBeInTheDocument();
+});
+
+test.each([
+  { first: 'closes', secondButton: 'Export session' },
+  { first: 'fails', secondButton: 'Save session' },
+] as const)('a queued folder save from $secondButton leaves the newest backup on disk after the first write $first', async ({ first, secondButton }) => {
+  const dir = fakeFolder('cases');
+  folderBrowser(dir);
+  folderMemory.dir = dir;
+  const getFileHandle = dir.getFileHandle;
+  let releaseFirst!: () => void;
+  let firstClosing!: () => void;
+  const release = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const closing = new Promise<void>(resolve => { firstClosing = resolve; });
+  const writes = vi.spyOn(dir, 'getFileHandle').mockImplementationOnce(async (...args) => {
+    const entry = await getFileHandle(...args);
+    return {
+      ...entry,
+      createWritable: async () => {
+        const stream = await entry.createWritable();
+        return { ...stream, close: async () => {
+          firstClosing();
+          await release;
+          if (first === 'fails') throw new Error('first folder close failed');
+          await stream.close();
+        } };
+      },
+    };
+  });
+  const store = await openStore();
+  await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  await waitFor(() => { expect(ctx.saveFolder).toBe(dir); });
+  const procId = firstProc();
+  const fileName = saveFileName(ctx.session!);
+
+  try {
+    await act(async () => { await ctx.setVerdict(procId, 'confirmed', 'older note'); });
+    await user.click(screen.getByRole('button', { name: 'Save session' }));
+    await closing;
+    await act(async () => { await ctx.setNote(procId, 'newer note', ctx.active!); });
+
+    if (secondButton === 'Export session') await user.click(screen.getByRole('tab', { name: 'Suspicious' }));
+    await user.click(screen.getByRole('button', { name: secondButton }));
+    await store.readSession(ctx.session!.id);
+    expect(dir.queryPermission).toHaveBeenCalledTimes(2); // Both acquired permission while handling their click.
+    expect(writes).toHaveBeenCalledOnce();
+  } finally { releaseFirst(); }
+
+  await waitFor(() => {
+    expect(writes).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(dir.files[fileName]!.text).verdicts).toMatchObject([{ procKey: procId, note: 'newer note' }]);
+  });
+  expect(await screen.findByText(`Saved ${fileName} in “cases”.`)).toBeInTheDocument();
+  expect(screen.queryByText('first folder close failed')).not.toBeInTheDocument();
 });
 
 test('beside Save session, a warning says the file holds command lines until redaction is ticked on the Confirmed tab', async () => {
@@ -807,10 +863,11 @@ async function heldStore(): Promise<{ store: Store; real: Store; release(): void
   let n = 0;
   const store = new Proxy(real, {
     get: (t, k: string) => (k === 'setVerdict'
-      ? async (v: Verdict) => {
+      ? async (v: Verdict, signal?: AbortSignal, field?: VerdictEdit) => {
         if (n++ === 0) await gate;
-        writes.push(`${v.status}:${v.note}`);
-        return t.setVerdict(v);
+        const committed = await t.setVerdict(v, signal, field);
+        writes.push(`${committed.status}:${committed.note}`);
+        return committed;
       }
       : t[k as keyof Store]),
   });
@@ -836,6 +893,36 @@ test('a note saved while a verdict write is still held keeps the verdict, and th
   expect(writes).toEqual(['confirmed:', 'confirmed:dropper']);   // in order: the older write cannot land last
   expect(ctx.verdicts.get(id)).toMatchObject({ status: 'confirmed', note: 'dropper' });
 }, 60_000);
+
+test.each(['verdict', 'note'] as const)('a stale tab can edit the %s without overwriting the other tab’s change', async field => {
+  const store = await openStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  await act(async () => { await ctx.setVerdict(id, 'benign', 'original note'); });
+  act(() => { ctx.selectProc(id); });
+
+  const otherTab = await openStore();
+  const [original] = await otherTab.listVerdicts(sid);
+  await act(async () => {
+    if (field === 'verdict') {
+      await otherTab.setVerdict({ ...original!, note: 'newer note' });
+      await ctx.toggleVerdict(id, 'confirmed');
+    } else {
+      await otherTab.setVerdict({ ...original!, status: 'confirmed' });
+      await ctx.setNote(id, 'newer note', ctx.active!);
+    }
+  });
+
+  const expected = { status: 'confirmed', note: 'newer note' };
+  if (field === 'verdict') {
+    const note = screen.getByRole('textbox', { name: 'Note' });
+    expect(note).toHaveValue('newer note');
+    await act(async () => { fireEvent.blur(note); });
+  }
+  expect(await store.listVerdicts(sid)).toMatchObject([expected]);
+  expect(ctx.verdicts.get(id)).toMatchObject(expected);
+});
 
 test('reopening a session with queued verdicts keeps the newest edit in the store', async () => {
   const { store, real, release, writes } = await heldStore();
@@ -1290,13 +1377,13 @@ async function scriptedStore(script: ('ok' | 'fail' | 'hang')[]): Promise<{ stor
   let n = 0;
   const store = new Proxy(real, {
     get: (t, k: string) => (k === 'setVerdict'
-      ? async (v: Verdict) => {
+      ? async (v: Verdict, signal?: AbortSignal, field?: VerdictEdit) => {
         const i = n++;
         if (i === 0) await gate;
         const what = script[i] ?? 'ok';
         if (what === 'hang') return new Promise<void>(() => undefined);
         if (what === 'fail') throw new Error(`disk full ${i}`);
-        return t.setVerdict(v);
+        return t.setVerdict(v, signal, field);
       }
       : t[k as keyof Store]),
   });
@@ -1576,6 +1663,16 @@ test('next to a confirmed launch item, only the confirmed process is counted as 
   await confirmedTab('i:btm:12', '700:1');
   expect(await screen.findByText(/Details for 1 suspicious process is left out because its capture isn.t loaded; re-add it to include/)).toBeInTheDocument();
   expect(screen.getByText(/Launch items are exported from their snapshot/)).toBeInTheDocument();
+});
+
+test('Suspicious notes keep PID labels for saved process keys when the capture is unloaded', async () => {
+  await confirmedTab('700:3', '703:7', 'ghost:705', 'i:btm:12', 'legacy');
+  const list = within(screen.getByRole('list', { name: 'Suspicious processes' }));
+  expect(list.getByText('note 700:3')).toHaveTextContent(/^PID 700 note 700:3$/);
+  expect(list.getByText('note 703:7')).toHaveTextContent(/^PID 703 note 703:7$/);
+  expect(list.getByText('note ghost:705')).toHaveTextContent(/^PID 705 note ghost:705$/);
+  expect(list.getByText('note i:btm:12')).toHaveTextContent(/^note i:btm:12$/);
+  expect(list.getByText('note legacy')).toHaveTextContent(/^note legacy$/);
 });
 
 test('a session with no confirmed launch item does not mention them', async () => {
@@ -1873,6 +1970,23 @@ test('Show in tree reveals an unflagged process inside a fold, opening just that
   expect(folds.some(el => el.getAttribute('aria-expanded') === 'false')).toBe(true);
 }, 60_000);
 
+test('Tree shows manual verdict badges on a process outside the queue', async () => {
+  const cap = await treeSession();
+  const target = procNamed(cap.model, 'git');
+  expect(cap.analysis.queue.some(q => q.members.includes(target.id))).toBe(false);
+  act(() => { ctx.showInTree(target.id); });
+  const row = () => within(screen.getByRole('treeitem', { selected: true }));
+  const detail = within(screen.getByRole('region', { name: 'Selected process' }));
+  expect(row().queryByTitle(/^Verdict:/)).not.toBeInTheDocument();
+
+  await user.click(detail.getByRole('button', { name: 'Mark suspicious' }));
+  expect(await row().findByTitle('Verdict: Suspicious')).toBeInTheDocument();
+  await user.click(detail.getByRole('button', { name: 'Mark benign' }));
+  expect(await row().findByTitle('Verdict: Benign')).toBeInTheDocument();
+  await user.click(detail.getByRole('button', { name: 'Mark benign' }));
+  await waitFor(() => { expect(row().queryByTitle(/^Verdict:/)).not.toBeInTheDocument(); });
+});
+
 test('Show in tree from the triage screen (key t) lands on the process', async () => {
   await treeSession('triage');
   await user.click(await screen.findByText(/display dialog/));
@@ -2030,6 +2144,35 @@ function fakeLayout(height = 84): { scrollTo: ReturnType<typeof vi.fn>; restore(
     },
   };
 }
+
+test('the virtual Triage list keeps aria-activedescendant mounted after scrolling away', async () => {
+  const layout = fakeLayout(96);
+  try {
+    const cap = await loadFixture('synthetic-lab.jsonl');
+    const template = cap.analysis.queue[0]!;
+    const rows: QueueRow[] = Array.from({ length: 100 }, (_, i) => ({
+      item: { ...template, key: `row-${i}` }, name: `Process ${i}`, args: '',
+      pid: null, status: 'unreviewed', routine: false, routineKept: null,
+    }));
+    render(<QueueList rows={rows} selectedKey="row-0" onSelect={() => {}} />);
+    const list = screen.getByRole('listbox', { name: 'Flagged processes' });
+    const id = list.getAttribute('aria-activedescendant')!;
+    const selected = within(list).getByRole('option', { selected: true });
+    expect(selected).toHaveAttribute('id', id);
+
+    layout.scrollTo.mockClear();
+    list.scrollTop = 80 * 32;
+    fireEvent.scroll(list);
+    await waitFor(() => {
+      expect(within(list).getByText('Process 80')).toBeInTheDocument();
+      expect(within(list).queryByText('Process 1')).not.toBeInTheDocument();
+    });
+    expect(list).toHaveAttribute('aria-activedescendant', id);
+    expect(document.getElementById(id)).toBe(selected);
+    expect(list).toContainElement(selected);
+    expect(layout.scrollTo).not.toHaveBeenCalled();
+  } finally { layout.restore(); }
+});
 
 test('virtual list: arrow keys scroll the selection into view, and a stale target never fires on a later rows change', async () => {
   const layout = fakeLayout();
@@ -2963,6 +3106,28 @@ test('the reimport offer names a shell or download tool that the saved copy woul
   await user.click(await screen.findByRole('button', { name: 'lab' }));
   const offer = await screen.findByRole('region', { name: 'Saved copy of lab' });
   expect(offer).toHaveTextContent('The file marks “curl” routine');
+});
+
+test('deleting a session from another tab while a capture loads rejects the capture write', async () => {
+  const name = 'synthetic-lab.jsonl';
+  handleBrowser([fileHandle(name)]);
+  const store = await openStore();
+  const sid = await openWith(store);
+  let finish!: (capture: LoadedCapture) => void;
+  runLoadMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await user.click(screen.getByRole('button', { name: 'Choose capture files' }));
+  await screen.findByRole('progressbar');
+
+  const otherTab = await openStore();
+  await otherTab.deleteSession(sid);
+  const capture = await loadFixture(name);
+  await act(async () => { finish(capture); });
+  await waitFor(() => { expect(screen.queryByRole('progressbar')).not.toBeInTheDocument(); });
+
+  expect(await store.listCaptures(sid)).toEqual([]);
+  expect(captureFileMemory.size).toBe(0);
+  expect(ctx.capture).toBeNull();
+  expect(screen.getByRole('alert')).toHaveTextContent('This session no longer exists. Open another session to load the capture.');
 });
 
 test('leaving a session while a capture loads stops its worker, and no error is shown', async () => {

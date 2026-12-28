@@ -59,7 +59,7 @@ function NodeItem({ row, cap, flag, routine, status, selected, onSelect, style, 
       <Twisty show={row.expandable} open={row.expanded}
         onClick={row.expandable ? () => { onToggle(row.key, !row.expanded); } : undefined} />
       {flag && <span className={`badge sev-${flag.severity}`}>{flag.severity}</span>}
-      {flag && (
+      {(flag || st !== 'unreviewed') && (
         <span className={`status st-${st}`} title={`Verdict: ${VERDICT_LABEL[st]}`}>
           <span aria-hidden="true">{STATUS_ICON[st]}</span><span className="sr-only">Verdict: {VERDICT_LABEL[st]}</span>
         </span>
