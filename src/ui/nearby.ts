@@ -62,6 +62,13 @@ function bound(ms: number[], x: number, strict: boolean): number {
 const pathsOf = (e: TimelineEvent): string[] =>
   e.kind === 'fork' || e.kind === 'spawn' || e.kind === 'exit' ? [] : [e.path, e.toPath].filter((p): p is string => !!p);
 
+/** A launch item can appear on several lanes, and a fork and spawn describe the same parent-child event. */
+function isAnchorCopy(event: TimelineEvent, anchor: TimelineEvent): boolean {
+  if (anchor.launchItem) return event.launchItem === anchor.launchItem;
+  return event.proc === anchor.other && event.other === anchor.proc && event.seq === anchor.seq &&
+    ((anchor.kind === 'fork' && event.kind === 'spawn') || (anchor.kind === 'spawn' && event.kind === 'fork'));
+}
+
 /**
  * The link between a process and the anchor's. A common ancestor counts only when it is a recorded process other than
  * the kernel or launchd (pid 0 or 1), which every process shares. Modes are tried in order; in each, the nearest.
@@ -111,7 +118,7 @@ export function nearby(cap: LoadedCapture, anchor: TimelineEvent, windowMs: numb
   const end = bound(idx.ms, at + windowMs, true);
   for (let i = bound(idx.ms, at - windowMs, false); i < end; i++) {
     const e = idx.events[i]!;
-    if (e.proc === anchor.proc) continue;
+    if (e.proc === anchor.proc || isAnchorCopy(e, anchor)) continue;
     total++;
     let g = groups.get(e.proc);
     if (!g) {
