@@ -106,3 +106,31 @@ test('a failed grouped undo can be retried with the original per-member statuses
   await act(async () => { await ctx.undoLastVerdict(); });
   expect(['200:1', '201:1', '202:1'].map(status)).toEqual(['unreviewed', 'benign', 'unreviewed']);
 });
+
+test('grouped undo leaves every member saved if any member has a newer verdict', async () => {
+  const store = await open();
+  await act(async () => { await ctx.toggleVerdict('200:1', 'confirmed'); });
+  const id = ctx.session!.id;
+  const original = (await store.listVerdicts(id)).find(v => v.procKey === '201:1')!;
+  const otherTab = await openStore();
+  await otherTab.setVerdict({ ...original, status: 'benign' }, undefined, 'status');
+  const saved = await store.listVerdicts(id);
+
+  await act(async () => { await ctx.undoLastVerdict(); });
+
+  expect(await store.listVerdicts(id)).toEqual(saved);
+  expect(['200:1', '201:1', '202:1'].map(status)).toEqual(['confirmed', 'benign', 'confirmed']);
+});
+
+test('undo can restore a status after another tab updates only its note', async () => {
+  const store = await open();
+  await act(async () => { await ctx.toggleVerdict('300:1', 'confirmed'); });
+  const id = ctx.session!.id;
+  const [original] = await store.listVerdicts(id);
+  const otherTab = await openStore();
+  await otherTab.setVerdict({ ...original!, note: 'note from another tab' }, undefined, 'note');
+
+  await act(async () => { await ctx.undoLastVerdict(); });
+
+  expect(await store.listVerdicts(id)).toMatchObject([{ procKey: '300:1', status: 'unreviewed', note: 'note from another tab' }]);
+});

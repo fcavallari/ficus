@@ -264,6 +264,31 @@ test('switching to a capture that is not loaded shows the re-add prompt instead 
   expect(demo.fingerprint).not.toBe('other-fp');
 });
 
+test('the capture picker distinguishes same-name files before and after reopening', async () => {
+  const sid = await openWith(await openStore());
+  const name = 'same-name.jsonl';
+  const file = (variant: LabName, fileName = name) => new NodeFile([labVariant(variant)!], fileName) as unknown as File;
+  runLoadMock.mockImplementation((input, progress, _signal, previous) => loadCapture(input, progress, previous));
+  await act(async () => { await ctx.loadFiles([
+    file('synthetic-lab-2.jsonl'), file('synthetic-lab-3.jsonl'), file('synthetic-lab-4.jsonl', 'unique.jsonl'),
+  ]); });
+
+  const picker = () => screen.getByRole('combobox', { name: 'Capture' });
+  const first = within(picker()).getByRole<HTMLOptionElement>('option', { name: `${name} (capture 1)` });
+  const second = within(picker()).getByRole<HTMLOptionElement>('option', { name: `${name} (capture 2)` });
+  expect(first.value).not.toBe(second.value);
+  expect(within(picker()).getByRole('option', { name: 'unique.jsonl' })).toBeInTheDocument();
+  await user.selectOptions(picker(), first);
+  expect(ctx.capture?.fingerprint).toBe(first.value);
+  await user.selectOptions(picker(), second);
+  expect(ctx.capture?.fingerprint).toBe(second.value);
+
+  act(() => { ctx.closeSession(); });
+  await act(async () => { await ctx.openSession(sid); });
+  expect(within(picker()).getByRole('option', { name: `${name} (capture 1) (not loaded)` })).toHaveValue(first.value);
+  expect(within(picker()).getByRole('option', { name: `${name} (capture 2) (not loaded)` })).toHaveValue(second.value);
+});
+
 test('Save session, beside the session name, downloads the session while triaging', async () => {
   render(<App />);
   await newSession('lab');
@@ -1791,6 +1816,27 @@ test('undo restores a verdict committed by another tab after this tab read the s
   expect(await store.listVerdicts(sid)).toMatchObject([{ status: 'confirmed', note: 'From the other tab' }]);
 });
 
+test('undo rejects a verdict that another tab changed away and back', async () => {
+  const store = await openStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  await act(async () => { await ctx.toggleVerdict(id, 'confirmed'); });
+  const [original] = await store.listVerdicts(sid);
+  const otherTab = await openStore();
+  await otherTab.setVerdict({ ...original!, status: 'benign' });
+  const { verdict: newer } = await otherTab.setVerdict({ ...original!, status: 'confirmed', note: 'another tab reviewed it again' });
+  expect(newer.statusUpdated).not.toBe(original!.statusUpdated);
+
+  await act(async () => { await ctx.undoLastVerdict(); });
+
+  expect(await store.listVerdicts(sid)).toEqual([newer]);
+  expect(ctx.verdicts.get(id)).toEqual(newer);
+  expect(ctx.lastVerdict).toBeNull();
+  expect(ctx.storeError).toMatch(/could not undo.*verdict.*changed/i);
+  await expect(ctx.prepareExport(sid)(() => store.listVerdicts(sid))).resolves.toEqual([newer]);
+});
+
 test('write A succeeds then write B fails: the screen goes back to A, which is what the store holds', async () => {
   const { store, real, release } = await scriptedStore(['ok', 'fail']);
   const sid = await openWith(store);
@@ -2179,6 +2225,40 @@ test('Tree disclosure toggles another branch without changing the selected proce
   expect(branch).toHaveAttribute('aria-selected', 'true');
 });
 
+test('Tree arrows enter, expand and leave a folded branch', async () => {
+  const parent = proc('100:1', [synthImg({ path: '/opt/example/reviewed-parent', signingId: null })]);
+  const child = proc('101:1', [apple('/usr/bin/true', ['true'])], { originalParent: parent.id });
+  const model = capture([parent, child]);
+  runLoadMock.mockResolvedValue({ fingerprint: 'tree-fold-keys', fileName: 'tree.jsonl', size: 1, model, analysis: analyze(model) });
+  await openWith(await openStore());
+  await drop('synthetic-lab.jsonl');
+  await user.click(screen.getByRole('tab', { name: 'Tree' }));
+  const tree = screen.getByRole('tree', { name: 'Process tree' });
+  const fold = within(tree).getByRole('treeitem', { name: /unflagged: true/i });
+  const activeRow = () => document.getElementById(tree.getAttribute('aria-activedescendant') ?? '');
+  tree.focus();
+  await user.keyboard('{ArrowDown}{ArrowRight}');
+  expect(activeRow()).toBe(fold);
+  expect(ctx.selected).toBe(parent.id);
+  expect(fold).toHaveAttribute('aria-expanded', 'false');
+
+  await user.keyboard('{ArrowRight}');
+  expect(activeRow()).toBe(fold);
+  expect(fold).toHaveAttribute('aria-expanded', 'true');
+  await user.keyboard('{ArrowDown}');
+  expect(activeRow()).toHaveTextContent('pid 101');
+  expect(ctx.selected).toBe(child.id);
+
+  await user.keyboard('{ArrowLeft}{ArrowLeft}');
+  expect(activeRow()).toBe(fold);
+  expect(fold).toHaveAttribute('aria-expanded', 'false');
+  await user.keyboard('{ArrowUp}');
+  expect(activeRow()).toHaveTextContent('pid 100');
+  await user.keyboard('{ArrowDown}');
+  expect(activeRow()).toBe(fold);
+  expect(tree).toHaveFocus();
+});
+
 test('mode switch moves sleep 90 under launchd', async () => {
   await treeSession();
   const sleep = await screen.findByText(/sleep 90/);
@@ -2376,6 +2456,41 @@ function fakeLayout(height = 84): { scrollTo: ReturnType<typeof vi.fn>; restore(
     },
   };
 }
+
+test.each(['process', 'fold'] as const)('Tree keeps the active %s mounted after scrolling away', async target => {
+  const layout = fakeLayout();
+  try {
+    const parent = proc('100:1', [synthImg({ path: '/opt/example/first-parent', signingId: null, seq: 1 })]);
+    const child = proc('101:1', [apple('/usr/bin/true', ['true'], { seq: 2 })], { originalParent: parent.id });
+    const others = Array.from({ length: 100 }, (_, i) => proc(`${200 + i}:1`, [
+      synthImg({ path: `/opt/example/other-${i}`, signingId: null, seq: i + 3 }),
+    ]));
+    const model = capture([parent, child, ...others]);
+    runLoadMock.mockResolvedValue({ fingerprint: 'tree-active-row', fileName: 'tree.jsonl', size: 1, model, analysis: analyze(model) });
+    await openWith(await openStore());
+    await drop('synthetic-lab.jsonl');
+    await user.click(screen.getByRole('tab', { name: 'Tree' }));
+    const tree = screen.getByRole('tree', { name: 'Process tree' });
+    tree.focus();
+    await user.keyboard(target === 'process' ? '{ArrowDown}' : '{ArrowDown}{ArrowRight}');
+    const id = tree.getAttribute('aria-activedescendant');
+    expect(id).toBeTruthy();
+    const active = document.getElementById(id!);
+    expect(active).toHaveTextContent(target === 'process' ? 'first-parent' : 'unflagged: true');
+
+    layout.scrollTo.mockClear();
+    tree.scrollTop = 80 * 28;
+    fireEvent.scroll(tree);
+    await waitFor(() => {
+      expect(within(tree).getByText('other-78')).toBeInTheDocument();
+      expect(within(tree).queryByText('other-0')).not.toBeInTheDocument();
+    });
+    expect(tree).toHaveAttribute('aria-activedescendant', id);
+    expect(tree).toContainElement(active);
+    expect(document.getElementById(id!)).toBe(active);
+    expect(layout.scrollTo).not.toHaveBeenCalled();
+  } finally { layout.restore(); }
+});
 
 test('the virtual Triage list keeps aria-activedescendant mounted after scrolling away', async () => {
   const layout = fakeLayout(96);
@@ -3610,6 +3725,31 @@ test('the Timeline activity strip describes the shown lanes in both flagged and 
   expectStripLabel();
   await user.selectOptions(show, 'all');
   expectStripLabel();
+});
+
+test('canceling a Timeline brush drag preserves the existing zoom', async () => {
+  await openWith(await openStore());
+  await drop('synthetic-lab.jsonl');
+  await user.click(screen.getByRole('tab', { name: 'Timeline' }));
+  await user.click(screen.getByRole('button', { name: 'Zoom in' }));
+  const strip = screen.getByRole('img', { name: /drag across the strip/i });
+  const zoom = () => strip.querySelector('.ov-win')?.outerHTML;
+  const before = zoom();
+  expect(strip.querySelector('.ov-win')).toBeInTheDocument();
+  const pointer = (type: string, clientX: number) =>
+    fireEvent(strip, new MouseEvent(type, { bubbles: true, clientX }));
+
+  pointer('pointerdown', 80);
+  pointer('pointermove', 240);
+  expect(strip.querySelector('.ov-brush')).toBeInTheDocument();
+  pointer('pointercancel', 240);
+  expect(strip.querySelector('.ov-brush')).not.toBeInTheDocument();
+  expect(zoom()).toBe(before);
+
+  pointer('pointerdown', 80);
+  pointer('pointermove', 240);
+  pointer('pointerup', 240);
+  expect(zoom()).not.toBe(before);
 });
 
 test('Timeline full range follows a growing capture and keeps an intentional zoom across Reload', async () => {

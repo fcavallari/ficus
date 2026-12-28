@@ -256,10 +256,13 @@ function TimelineInner({ cap, queue }: { cap: LoadedCapture; queue: QueueItem[] 
     brush.current = { ...brush.current, x1: localX(e) };
     setBrushBox(brush.current);
   };
-  const onBrushUp = () => {
-    const b = brush.current;
+  const clearBrush = () => {
     brush.current = null;
     setBrushBox(null);
+  };
+  const onBrushUp = () => {
+    const b = brush.current;
+    clearBrush();
     if (!b) return;
     if (Math.abs(b.x1 - b.x0) < 4) {
       const mid = ovMs(b.x0);
@@ -352,7 +355,7 @@ function TimelineInner({ cap, queue }: { cap: LoadedCapture; queue: QueueItem[] 
               </span>
             </span>
             <svg width={chartW} height={34} className="ov-svg" role="img" aria-label={`${ACTIVITY_LABEL}. Drag across the strip to zoom in.`}
-              onPointerDown={onBrushDown} onPointerMove={onBrushMove} onPointerUp={onBrushUp} onPointerCancel={onBrushUp}>
+              onPointerDown={onBrushDown} onPointerMove={onBrushMove} onPointerUp={onBrushUp} onPointerCancel={clearBrush}>
               {overview.counts.map((n, b) => n > 0 && (
                 <rect key={b} className="ov-bar" x={(b / BUCKETS) * chartW} width={Math.max(1, chartW / BUCKETS - 0.5)}
                   y={30 - Math.max(1.5, Math.sqrt(n / overview.max) * 24)} height={Math.max(1.5, Math.sqrt(n / overview.max) * 24)} />

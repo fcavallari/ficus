@@ -386,6 +386,7 @@ button.primary.accent:hover { background: var(--text); border-color: var(--text)
   border-bottom: 1px solid var(--rule); font: 12px var(--mono); overflow: hidden; }
 .trow:hover { background: var(--raised); }
 .trow.sel { background: var(--active); box-shadow: inset 2px 0 0 var(--accent); font-weight: 600; }
+.tscroll:focus-visible .trow.active { outline: 1px solid var(--accent); outline-offset: -1px; }
 .trow.routine { opacity: .55; }
 .trow.ghost .tname { font-style: italic; color: var(--muted); }
 .trow.fold { color: var(--muted); background: var(--raised); font-family: var(--font); }

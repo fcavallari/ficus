@@ -70,8 +70,13 @@ export function useSaveSession(): SaveSession {
           if (result.status === 'rejected') throw result.reason;
           const dir = result.value;
           if (!dir) return;   // picker closed
-          const data = await snapshot();
-          await writeFile(dir, name, JSON.stringify(data, null, 2));
+          const write = async () => {
+            const data = await snapshot();
+            await writeFile(dir, name, JSON.stringify(data, null, 2));
+          };
+          // The local queue preserves click order. The browser lock covers the snapshot and file close across tabs.
+          if (navigator.locks) await navigator.locks.request(`ficus:folder-save:${session.id}`, write);
+          else await write();
           setError(null);
           setDone(`Saved ${name} in “${dir.name}”.`);
         });

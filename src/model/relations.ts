@@ -1,5 +1,5 @@
 import type { CaptureModel, PersistenceItem, ProcId, Process, TokenKey } from './types';
-import { basename, latestImage, normPath } from './util';
+import { basename, latestImage, normPath, timeMs } from './util';
 
 export type ParentMode = 'original' | 'current' | 'responsible';
 
@@ -24,17 +24,21 @@ function tokenPidversion(token: TokenKey): number {
   return Number(token.split(':')[1]);
 }
 
-/** start_time in ms; NaN when absent or unparseable. */
-function startMs(p: Ref): number {
-  return p.startTime === null ? NaN : Date.parse(p.startTime);
+/** The fractional digits below a millisecond, for comparing eslogger times within one tick. */
+function subMillisecond(time: string | null): string {
+  return (time?.match(/:\d{2}\.\d{3}(\d+)/)?.[1] ?? '').replace(/0+$/, '');
 }
 
-/** False when cand started after child, so it cannot be child's parent (PID reuse). Unknown times pass;
- *  pid 1 always passes, since launchd's start_time can be later than its children's (v6 captures). */
+/** A PID candidate must have been alive at the child's start, where timestamps are known.
+ *  PID 1 is exempt because launchd can report a later start time in v6 captures. */
 function couldPrecede(cand: Process, child: Ref): boolean {
-  if (cand.pid === 1) return true;
-  const c = startMs(cand), k = startMs(child);
-  return Number.isNaN(c) || Number.isNaN(k) || c <= k;
+  const childStart = timeMs(child.startTime);
+  if (cand.pid === 1 || childStart === null) return true;
+  const start = timeMs(cand.startTime);
+  if (start !== null && start > childStart) return false;
+  const exit = timeMs(cand.exitTime);
+  return exit === null || exit > childStart ||
+    (exit === childStart && subMillisecond(cand.exitTime) >= subMillisecond(child.startTime));
 }
 
 /** Fills originalParent, currentParent and responsible on every process, creating ghosts
@@ -66,7 +70,7 @@ export function resolveRelations(m: CaptureModel): void {
     return best;
   };
 
-  /** The latest captured holder of pid seen by child's first event that did not start after child. */
+  /** The latest captured holder of the PID seen by the child's first event whose lifetime fits. */
   const pidHolder = (pid: number, child: Ref): Process | undefined =>
     latestAtOrBefore(byPid.get(pid)?.filter(p => couldPrecede(p, child)), child.firstSeq);
 
@@ -161,24 +165,34 @@ export function resolveRelations(m: CaptureModel): void {
   // Pass C: persistence creators. A plist lands by a create, a rename or a copy (clone or copyfile, which is how `cp`
   // copies on a modern Mac): the same destinations persistence-plist counts (landedAt in rules.ts).
   const writers = new Map<string, { seq: number; proc: ProcId }[]>();
+  for (const item of m.persistence) {
+    item.creator = null;
+    if (item.plistPath === null) continue;
+    const key = normPath(item.plistPath);
+    if (!writers.has(key)) writers.set(key, []);
+  }
+  if (writers.size === 0) return;
+
   for (const p of procs) {
     for (const op of p.fileOps) {
       const target = op.kind === 'create' ? op.path : op.kind === 'rename' || op.kind === 'copy' ? op.toPath : undefined;
       if (target === undefined) continue;
-      const key = normPath(target);
-      const list = writers.get(key);
-      const entry = { seq: op.seq, proc: p.id };
-      if (list) list.push(entry);
-      else writers.set(key, [entry]);
+      writers.get(normPath(target))?.push({ seq: op.seq, proc: p.id });
     }
   }
+  // Stable descending order keeps the first collected writer in a sequence tie.
+  for (const list of writers.values()) list.sort((a, b) => b.seq - a.seq);
   for (const item of m.persistence) {
-    if (item.plistPath === null) { item.creator = null; continue; }
-    let best: { seq: number; proc: ProcId } | undefined;
-    for (const w of writers.get(normPath(item.plistPath)) ?? []) {
-      if (w.seq < item.seq && (!best || w.seq > best.seq)) best = w;
+    if (item.plistPath === null) continue;
+    const list = writers.get(normPath(item.plistPath))!;
+    let lo = 0, hi = list.length;
+    // The first writer below this sequence is the latest one strictly before the registration.
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (list[mid]!.seq < item.seq) hi = mid;
+      else lo = mid + 1;
     }
-    item.creator = best ? best.proc : null;
+    item.creator = list[lo]?.proc ?? null;
   }
 }
 

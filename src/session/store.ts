@@ -26,6 +26,12 @@ export class CaptureRevisionChanged extends Error {
   constructor() { super('This capture changed in another tab. Reload it before editing its reviews.'); }
 }
 
+export class VerdictRevisionChanged extends Error {
+  constructor(readonly verdicts: readonly Verdict[]) {
+    super('The verdict changed in another tab.');
+  }
+}
+
 export interface Store {
   listSessions(): Promise<Session[]>;
   readSession(id: string): Promise<{ session: Session; captures: CaptureRec[]; verdicts: Verdict[]; routine: RoutineRec[] } | null>;
@@ -40,8 +46,9 @@ export interface Store {
   reloadCapture(rec: CaptureRec, previous: CaptureIdentity, resolveKey: (key: string) => string | null, signal?: AbortSignal): Promise<Verdict[]>;
   listCaptures(sessionId: string): Promise<CaptureRec[]>;
   setVerdict(v: Verdict, signal?: AbortSignal, field?: VerdictEdit, capture?: CaptureRevision): Promise<VerdictWrite>;
-  /** Merges edited fields and advances the session revision atomically. Returns each committed row and its prior status. */
-  setVerdicts(verdicts: readonly Verdict[], signal?: AbortSignal, field?: VerdictEdit, capture?: CaptureRevision): Promise<VerdictWrite[]>;
+  /** Merges edited fields atomically. Undo can require the last status revision for each process in the capture. */
+  setVerdicts(verdicts: readonly Verdict[], signal?: AbortSignal, field?: VerdictEdit, capture?: CaptureRevision,
+    expectedStatusRevisions?: ReadonlyMap<string, string | null>): Promise<VerdictWrite[]>;
   listVerdicts(sessionId: string, fingerprint?: string): Promise<Verdict[]>;
   /** Writes the mark and bumps its session's updated time in one transaction. */
   addRoutine(r: RoutineRec, signal?: AbortSignal): Promise<void>;
@@ -197,11 +204,14 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
     }
   };
 
-  const setVerdicts = async (verdicts: readonly Verdict[], signal?: AbortSignal, field: VerdictEdit = 'both', capture?: CaptureRevision): Promise<VerdictWrite[]> => {
+  const setVerdicts = async (verdicts: readonly Verdict[], signal?: AbortSignal, field: VerdictEdit = 'both', capture?: CaptureRevision,
+    expectedStatusRevisions?: ReadonlyMap<string, string | null>): Promise<VerdictWrite[]> => {
     const first = verdicts[0];
     if (!first) return [];
     if (verdicts.some(v => v.sessionId !== first.sessionId)) throw new Error('verdicts must belong to the same session');
-    if (capture && verdicts.some(v => v.fingerprint !== first.fingerprint)) throw new Error('verdicts must belong to the same capture');
+    if ((capture || expectedStatusRevisions) && verdicts.some(v => v.fingerprint !== first.fingerprint)) {
+      throw new Error('verdicts must belong to the same capture');
+    }
     const db = await conn();
     signal?.throwIfAborted();
     const tx = db.transaction(capture ? ['sessions', 'verdicts', 'captures'] : ['sessions', 'verdicts'], 'readwrite');
@@ -220,8 +230,12 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
         if (!sameCaptureRevision(current, capture)) throw new CaptureRevisionChanged();
       }
       const updated = nextUpdated(session.updated);
-      const committed = await Promise.all(verdicts.map(async (verdict): Promise<VerdictWrite> => {
-        const old = await rows.get([verdict.sessionId, verdict.fingerprint, verdict.procKey]);
+      const previous = await Promise.all(verdicts.map(async v => rows.get([v.sessionId, v.fingerprint, v.procKey])));
+      if (expectedStatusRevisions && verdicts.some((v, i) => expectedStatusRevisions.get(v.procKey) !== statusRevision(previous[i]))) {
+        throw new VerdictRevisionChanged(previous.filter(v => v !== undefined));
+      }
+      const committed = verdicts.map((verdict, i): VerdictWrite => {
+        const old = previous[i];
         const previousStatus = old?.status ?? 'unreviewed';
         return {
           verdict: {
@@ -232,7 +246,7 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
           },
           previousStatus,
         };
-      }));
+      });
       for (const { verdict } of committed) pending.push(rows.put(verdict));
       pending.push(sessions.put({ ...session, updated }));
       await Promise.all(pending);

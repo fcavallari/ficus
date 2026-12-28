@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState, type DragEvent } from 'react';
 import { sampleFile, sampleForSession } from '../samples/catalog';
 import { handlesSupported, pickCaptureFiles, sourcedFromDrop } from '../session/capture-files';
+import type { CaptureRec } from '../session/store';
 import { Fig, Mark, Wordmark } from './Brand';
 import { TimelineView } from './TimelineView';
 import { ConfirmedTab, SaveFolderNote, useSaveSession } from './ConfirmedTab';
@@ -20,6 +21,23 @@ const TABS: { id: View; label: string }[] = [
 ];
 
 const fmt = (n: number): string => n.toLocaleString('en-US');
+
+/** Number only colliding names, using the saved addition time so reloads keep the same labels. */
+function duplicateCaptureLabels(captures: readonly CaptureRec[]): Map<string, string> {
+  const byName = new Map<string, CaptureRec[]>();
+  for (const rec of captures) {
+    const group = byName.get(rec.fileName);
+    if (group) group.push(rec);
+    else byName.set(rec.fileName, [rec]);
+  }
+  const labels = new Map<string, string>();
+  for (const [name, group] of byName) {
+    if (group.length < 2) continue;
+    group.sort((a, b) => a.added.localeCompare(b.added) || a.fingerprint.localeCompare(b.fingerprint));
+    group.forEach((rec, i) => labels.set(rec.fingerprint, `${name} (capture ${i + 1})`));
+  }
+  return labels;
+}
 
 /** The guide's door, at the right of the top bar on every screen. */
 export function GuideLink() {
@@ -297,6 +315,7 @@ function SampleNote() {
 export function SessionScreen() {
   const c = useSession();
   const session = c.session!;
+  const duplicateLabels = useMemo(() => duplicateCaptureLabels(c.capRecs), [c.capRecs]);
   const [over, setOver] = useState(false);
   // dragenter and dragleave fire for every element the pointer crosses: the drag has left only when they balance.
   const depth = useRef(0);
@@ -354,7 +373,7 @@ export function SessionScreen() {
                 {c.active === null && <option value="" disabled>Select a capture</option>}
                 {c.capRecs.map(r => (
                   <option key={r.fingerprint} value={r.fingerprint}>
-                    {c.captures.has(r.fingerprint) ? r.fileName : `${r.fileName} (not loaded)`}
+                    {duplicateLabels.get(r.fingerprint) ?? r.fileName}{c.captures.has(r.fingerprint) ? '' : ' (not loaded)'}
                   </option>
                 ))}
               </select>
