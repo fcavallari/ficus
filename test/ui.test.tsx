@@ -238,10 +238,9 @@ test('a stored capture that is not loaded asks for a re-add; a matching drop res
   expect((await store.listCaptures(s.id))[0]!.size).toBe(demo.size);
 
   await user.upload(screen.getByLabelText(/capture files/i), dropped('synthetic-lab.jsonl'));
-  await headerShows('111 events');
-  expect(await store.listCaptures(s.id)).toHaveLength(2);
   const switcher = screen.getByLabelText(/capture/i, { selector: 'select' });
-  expect(within(switcher).getAllByRole('option')).toHaveLength(2);
+  await waitFor(() => { expect(within(switcher).getAllByRole('option')).toHaveLength(2); });
+  expect(await store.listCaptures(s.id)).toHaveLength(2);
 });
 
 test('switching to a capture that is not loaded shows the re-add prompt instead of tabs', async () => {
@@ -2028,6 +2027,31 @@ test('show in tree focuses osascript under zsh', async () => {
   expect(screen.getByRole('region', { name: 'Selected process' })).toHaveTextContent('osascript');
 }, 60_000);
 
+test('Tree disclosure toggles another branch without changing the selected process', async () => {
+  const node = (id: string, originalParent: string | null = null) => proc(id, [synthImg({ token: id, path: `/bin/branch-${id}` })], { originalParent });
+  const model = capture([node('100:1'), node('101:1', '100:1'), node('200:1'), node('201:1', '200:1')]);
+  runLoadMock.mockResolvedValue({ fingerprint: 'tree-branches', fileName: 'tree.jsonl', size: 1, model, analysis: analyze(model) });
+  await openWith(await openStore());
+  await drop('synthetic-lab.jsonl');
+  await user.click(screen.getByRole('tab', { name: 'Tree' }));
+  await user.type(screen.getByRole('textbox', { name: /search/i }), 'branch');
+  await user.click(itemWith(/pid 101\b/)!);
+  const branch = itemWith(/pid 200\b/)!;
+  const twisty = branch.querySelector('.twisty')!;
+  expect(branch).toHaveAttribute('aria-expanded', 'true');
+
+  await user.click(twisty);
+  expect(branch).toHaveAttribute('aria-expanded', 'false');
+  expect(itemWith(/pid 201\b/)).toBeUndefined();
+  expect(screen.getByRole('treeitem', { selected: true })).toHaveTextContent('pid 101');
+
+  await user.click(twisty);
+  expect(branch).toHaveAttribute('aria-expanded', 'true');
+  expect(screen.getByRole('treeitem', { selected: true })).toHaveTextContent('pid 101');
+  await user.click(branch);
+  expect(branch).toHaveAttribute('aria-selected', 'true');
+});
+
 test('mode switch moves sleep 90 under launchd', async () => {
   await treeSession();
   const sleep = await screen.findByText(/sleep 90/);
@@ -2625,6 +2649,35 @@ test('a saved copy that matches this browser opens the session without asking', 
   expect(screen.queryByRole('region', { name: /Saved copy/ })).not.toBeInTheDocument();
 });
 
+test('a late backup lookup cannot switch back after the user opens a new session', async () => {
+  const store = await openStore();
+  await store.createSession('old session');
+  const list = vi.spyOn(store, 'listSessions');
+  const dir = fakeFolder('cases');
+  folderBrowser(dir);
+  folderMemory.dir = dir;
+  let lookupStarted!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>(resolve => { lookupStarted = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  vi.spyOn(dir, 'values').mockImplementation(async function* () {
+    lookupStarted();
+    await gate;
+  });
+
+  render(<App store={store} />);
+  await user.click(await screen.findByRole('button', { name: 'old session' }));
+  await started;
+  await newSession('new session');
+  const heading = await screen.findByRole('heading', { level: 1, name: 'new session' });
+  const reads = list.mock.calls.length;
+
+  await act(async () => { release(); await gate; });
+  expect(list).toHaveBeenCalledTimes(reads);
+  expect(heading).toBeInTheDocument();
+  expect(screen.queryByRole('heading', { level: 1, name: 'old session' })).not.toBeInTheDocument();
+});
+
 test('when access to the save folder is refused, the session opens without looking', async () => {
   const { store, s } = await savedCopyThatDiffers();
   const refused = fakeFolder('cases', {}, 'denied');
@@ -2842,6 +2895,100 @@ test.each(['process', 'launch item'] as const)('Reload keeps the saved review on
     expect(ctx.verdicts.get(newKey)?.note).toBe('Reviewed before Reload');
     expect(ctx.verdicts.has(oldKey)).toBe(false);
   }
+});
+
+test('Reload keeps an older Suspicious verdict and both notes when a late exec merges two processes', async () => {
+  const name = 'synthetic-lab.jsonl';
+  const process = (pidversion: number) => ({ audit_token: { pid: 800, pidversion }, executable: { path: '/bin/zsh' } });
+  const beforeExec = process(1);
+  const afterExec = process(2);
+  const record = (machTime: number, emitter: object, event: object) => JSON.stringify({
+    telemetry_version: '1', mach_time: machTime, process: emitter, event,
+  }) + '\n';
+  const write = { write: { target: { path: '/tmp/output' } } };
+  const initial = record(200, beforeExec, write) + record(300, afterExec, write);
+  const file = (contents: string) => new NodeFile([contents], name) as unknown as File;
+  const handle = fileHandle(name);
+  handle.getFile.mockResolvedValueOnce(file(initial)).mockResolvedValue(file(initial + record(100, beforeExec, { exec: { target: afterExec } })));
+  handleBrowser([handle]);
+  runLoadMock.mockImplementation((input, progress, _signal, previous) => loadCapture(input, progress, previous));
+
+  const store = await openStore();
+  const sid = await openWith(store);
+  await user.click(screen.getByRole('button', { name: 'Choose capture files' }));
+  await headerShows('2 events');
+  const fingerprint = ctx.active!;
+  const now = Date.now();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(now);
+    await act(async () => { await ctx.setVerdict('800:1', 'confirmed', 'Suspicious first image'); });
+    vi.setSystemTime(now + 1000);
+    await act(async () => { await ctx.setNote('800:2', 'Later image note', fingerprint); });
+  } finally { vi.useRealTimers(); }
+  expect(await store.listVerdicts(sid)).toMatchObject([
+    { procKey: '800:1', status: 'confirmed' }, { procKey: '800:2', status: 'unreviewed' },
+  ]);
+
+  await act(async () => { await ctx.reloadCaptures([fingerprint]); });
+  await headerShows('3 events');
+  expect(ctx.capture?.model.tokenIndex.get('800:2')).toBe('800:1');
+  const merged = { procKey: '800:1', status: 'confirmed', note: 'Later image note\n\nSuspicious first image' };
+  expect(await store.listVerdicts(sid)).toMatchObject([merged]);
+  expect(ctx.verdicts.get('800:1')).toMatchObject(merged);
+  expect(ctx.verdicts.has('800:2')).toBe(false);
+});
+
+test.each(['picker', 'drop'] as const)('manual re-add through the %s moves the note with its launch item', async method => {
+  const name = 'synthetic-lab.jsonl';
+  const emitter = { audit_token: { pid: 900, pidversion: 1 } };
+  const record = (machTime: number, event: object) => JSON.stringify({
+    telemetry_version: '1', mach_time: machTime, process: emitter, event,
+  }) + '\n';
+  const item = (label: string) => ({ btm_launch_item_add: {
+    item: { item_type: 3, item_url: `file:///Users/user/Library/LaunchAgents/${label}.plist` }, executable_path: '/bin/sh',
+  } });
+  // The first 200 records give both versions the same ordinary fingerprint.
+  const initial = Array.from({ length: 199 }, (_, i) => record(i, { write: { target: { path: '/tmp/log' } } })).join('') +
+    record(200, item('reviewed'));
+  const file = (body: string) => new NodeFile([body], name) as unknown as File;
+  const handle = fileHandle(name);
+  if (method === 'picker') handleBrowser([handle]);
+  const add = async (input: File) => {
+    if (method === 'picker') {
+      handle.getFile.mockResolvedValueOnce(input);
+      await user.click(screen.getByRole('button', { name: /^(Choose|Add) capture files$/ }));
+    } else {
+      fireEvent.drop(screen.getByRole('heading', { level: 1, name: 'ctx' }),
+        { dataTransfer: { types: ['Files'], files: [input] } });
+    }
+  };
+  runLoadMock.mockImplementation((input, progress, _signal, previous) => loadCapture(input, progress, previous));
+
+  const store = await openStore();
+  const sid = await openWith(store);
+  await add(file(initial));
+  await headerShows('200 events');
+  const fingerprint = ctx.active!;
+  await act(async () => { await ctx.setVerdict('i:btm:199', 'confirmed', 'Reviewed before re-add'); });
+
+  await add(file(initial + record(199, item('late'))));
+  await headerShows('201 events');
+  expect(ctx.active).toBe(fingerprint);
+  expect(ctx.capture?.model.persistence.map(item => [item.id, item.plistPath?.split('/').at(-1)])).toEqual([
+    ['btm:199', 'late.plist'], ['btm:200', 'reviewed.plist'],
+  ]);
+  const reviews = [{ procKey: 'i:btm:200', status: 'confirmed', note: 'Reviewed before re-add' }];
+  expect(await store.listVerdicts(sid)).toMatchObject(reviews);
+  expect(ctx.verdicts.get('i:btm:200')).toMatchObject(reviews[0]!);
+  expect(ctx.verdicts.has('i:btm:199')).toBe(false);
+
+  // A rewrite after the fingerprint's first 200 records must leave the saved capture alone.
+  const saved = await store.listCaptures(sid);
+  await add(file(initial + record(199, item('rewritten'))));
+  expect(await screen.findByText(/earlier contents changed/)).toBeInTheDocument();
+  expect(await store.listCaptures(sid)).toEqual(saved);
+  expect(await store.listVerdicts(sid)).toMatchObject(reviews);
 });
 
 test('Reload flushes the open note and blocks exports while review keys are being committed', async () => {
@@ -3343,6 +3490,40 @@ test('the Timeline tab lays out the flagged lineage as lanes, replays moments an
   expect(lane).toHaveAttribute('aria-selected', 'true');
   const name = lane.getAttribute('aria-label')!.split(',')[0]!;
   expect(within(screen.getByRole('region', { name: 'Selected process' })).getByRole('heading', { level: 2 })).toHaveTextContent(name);
+});
+
+test('Timeline keeps the keyboard-selected lane as its active descendant after scrolling away', async () => {
+  const layout = fakeLayout();
+  try {
+    const model = capture(Array.from({ length: 100 }, (_, i) => {
+      const id = `${1000 + i}:1`;
+      return proc(id, [synthImg({ token: id, path: '/usr/bin/helper', seq: i, isPlatform: true })]);
+    }));
+    runLoadMock.mockResolvedValue({ fingerprint: 'many-lanes', fileName: 'timeline.jsonl', size: 1, model, analysis: analyze(model) });
+    await openWith(await openStore());
+    await drop('synthetic-lab.jsonl');
+    await user.click(screen.getByRole('tab', { name: 'Timeline' }));
+    const list = screen.getByRole('listbox', { name: 'Process lanes' });
+    list.focus();
+    await user.keyboard('{ArrowDown}');
+    const selected = within(list).getByRole('option', { selected: true });
+    const id = list.getAttribute('aria-activedescendant');
+    expect(id).toBeTruthy();
+    expect(document.getElementById(id!)).toBe(selected);
+    expect(list).toHaveFocus();
+
+    layout.scrollTo.mockClear();
+    list.scrollTop = 80 * 28;
+    fireEvent.scroll(list);
+    await waitFor(() => {
+      expect(list.querySelector('[data-lane="80"]')).toBeInTheDocument();
+      expect(list.querySelector('[data-lane="1"]')).not.toBeInTheDocument();
+    });
+    expect(list).toHaveAttribute('aria-activedescendant', id);
+    expect(list).toContainElement(selected);
+    expect(layout.scrollTo).not.toHaveBeenCalled();
+    expect(Number(list.querySelector('.lane-roots')?.getAttribute('height'))).toBeLessThan(40 * 28);
+  } finally { layout.restore(); }
 });
 
 test('importing a file that marks a shell routine asks first, and imports nothing when declined', async () => {

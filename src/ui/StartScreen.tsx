@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { diffExport, riskyRoutineWarning, type ExportDiff } from '../session/export';
 import { findSavedCopy, folderSupported, permitted, savedCopyRevision, type SavedCopy } from '../session/folder';
 import { SessionRevisionChanged, type Session } from '../session/store';
@@ -44,6 +44,17 @@ export function StartScreen() {
   /** The bundled sample being opened, so its card cannot be pressed twice. */
   const [opening, setOpening] = useState<string | null>(null);
   const [sampleError, setSampleError] = useState<string | null>(null);
+  const navigation = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => { navigation.current?.abort(); }, []);
+
+  const beginNavigation = () => {
+    navigation.current?.abort();
+    navigation.current = new AbortController();
+    setChecking(null);
+    setOpening(null);
+    setReimporting(false);
+    return navigation.current.signal;
+  };
 
   /**
    * Opens a bundled sample: its own session, made the first time and found by name after that, with the capture loaded
@@ -51,15 +62,16 @@ export function StartScreen() {
    * you have opened before just brings it back, with your verdicts.
    */
   const openSample = async (sample: Sample) => {
+    const signal = beginNavigation();
     setOpening(sample.id); setSampleError(null);
     try {
       const name = sampleSessionName(sample);
       const session = c.sessions.find(x => x.name === name) ?? await c.createSession(name);
-      if (!session) return;   // the banner explains
-      await c.openSession(session.id, async () => [{ file: await sampleFile(sample), handle: null }]);
+      if (!session || signal.aborted) return;
+      await c.openSession(session.id, async () => [{ file: await sampleFile(sample), handle: null }], signal);
     } catch (e) {
-      setSampleError(`Could not open ${sample.title}: ${e instanceof Error ? e.message : String(e)}`);
-    } finally { setOpening(null); }
+      if (!signal.aborted) setSampleError(`Could not open ${sample.title}: ${e instanceof Error ? e.message : String(e)}`);
+    } finally { if (!signal.aborted) setOpening(null); }
   };
 
   const readOffer = async (id: string, folder: string, copy: SavedCopy): Promise<SavedCopyOffer | null> => {
@@ -75,15 +87,19 @@ export function StartScreen() {
    * A folder that cannot be read (access refused, folder gone) is passed over: the session opens as it is.
    */
   const open = async (s: Session) => {
+    const signal = beginNavigation();
     const dir = c.saveFolder;
     if (dir && folderSupported()) {
       setChecking(s.id);
       try {
         // Asked first, while the click still counts: the browser forgets the grant after a restart.
         if (await permitted(dir, 'read', true)) {
+          if (signal.aborted) return;
           const copy = await findSavedCopy(dir, s);
+          if (signal.aborted) return;
           if (copy) {
             const next = await readOffer(s.id, dir.name, copy);
+            if (signal.aborted) return;
             if (next && !next.diff.same) {
               setOfferError(null);
               setOffer(next);
@@ -91,23 +107,32 @@ export function StartScreen() {
             }
           }
         }
-      } catch { /* see above */ } finally { setChecking(null); }
+      } catch { /* see above */ } finally { if (!signal.aborted) setChecking(null); }
     }
-    await c.openSession(s.id);
+    if (!signal.aborted) await c.openSession(s.id, undefined, signal);
+  };
+  const openWithoutBackup = (id: string) => {
+    const signal = beginNavigation();
+    setOffer(null);
+    void c.openSession(id, undefined, signal);
   };
   const reimport = async ({ session, folder, copy }: SavedCopyOffer) => {
+    const signal = beginNavigation();
     setOfferError(null);
     setReimporting(true);
     try {
       await c.reimportSession(session.id, copy.data, session.updated);
+      if (signal.aborted) return;
       setOffer(null);
-      await c.openSession(session.id);
+      await c.openSession(session.id, undefined, signal);
     } catch (e) {
+      if (signal.aborted) return;
       if (e instanceof SessionRevisionChanged) {
         const refreshed = await readOffer(session.id, folder, copy).catch(() => null);
+        if (signal.aborted) return;
         if (refreshed?.diff.same) {
           setOffer(null);
-          await c.openSession(session.id);
+          await c.openSession(session.id, undefined, signal);
           return;
         }
         if (refreshed) setOffer(refreshed);
@@ -116,7 +141,7 @@ export function StartScreen() {
         setOfferError(`Could not reimport ${copy.fileName}: ${e instanceof Error ? e.message : String(e)}`);
       }
     } finally {
-      setReimporting(false);
+      if (!signal.aborted) setReimporting(false);
     }
   };
 
@@ -124,10 +149,11 @@ export function StartScreen() {
     e.preventDefault();
     const n = name.trim();
     if (!n) return;
+    const signal = beginNavigation();
     const s = await c.createSession(n);
-    if (!s) return;   // the banner explains; keep the form open
+    if (!s || signal.aborted) return;
     setName(''); setCreating(false);
-    await c.openSession(s.id);
+    await c.openSession(s.id, undefined, signal);
   };
   const rename = async (e: FormEvent, id: string) => {
     e.preventDefault();
@@ -203,7 +229,7 @@ export function StartScreen() {
                   {offer?.session.id === s.id ? (
                     <ReimportOffer {...offer} error={offerError} busy={reimporting}
                       onReimport={() => { void reimport(offer); }}
-                      onOpen={() => { setOffer(null); void c.openSession(s.id); }}
+                      onOpen={() => { openWithoutBackup(s.id); }}
                       onCancel={() => { setOffer(null); }} />
                   ) : renaming === s.id ? (
                     <form className="new-session" onSubmit={e => { void rename(e, s.id); }}>
@@ -234,7 +260,7 @@ export function StartScreen() {
                 <h3 id="import-h">Import a session</h3>
                 <p className="muted small">A session saved from a session’s page, on this machine or another.</p>
               </div>
-              <ImportSession />
+              <ImportSession onOpen={openWithoutBackup} />
             </section>
           </div>
 

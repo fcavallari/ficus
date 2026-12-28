@@ -1,4 +1,5 @@
 import { expect, test } from 'vitest';
+import { loadCapture } from '../src/ingest/load';
 import { buildModel } from '../src/model/builder';
 import { displayName } from '../src/model/relations';
 import type { CaptureModel, Image } from '../src/model/types';
@@ -84,6 +85,48 @@ test('launch items: persistence findings carry their items', () => {
     expect(x.kind).toBe('persistence');
     expect(x.launchItems[0]!.id).toBe(q.persistenceId);
   }
+});
+
+test('launch registrations with missing or repeated sequences keep separate reviews and plists', async () => {
+  const registrations = [
+    { name: 'missing-first', seq: undefined, status: 'confirmed' },
+    { name: 'repeated-first', seq: 7, status: 'benign' },
+    { name: 'unique', seq: 8, status: 'confirmed' },
+    { name: 'missing-second', seq: undefined, status: 'benign' },
+    { name: 'repeated-second', seq: 7, status: 'confirmed' },
+    { name: 'explicit-zero', seq: 0, status: 'benign' },
+  ] as const;
+  const plist = (name: string) => `/Users/user/Library/LaunchAgents/${name}.plist`;
+  const lines = registrations.map(({ name, seq }) => JSON.stringify({
+    global_seq_num: seq, time: '2026-11-12T00:00:03Z', process: { audit_token: { pid: 800, pidversion: 1 } },
+    event: { btm_launch_item_add: {
+      item: { item_type: 3, item_url: `file://${plist(name)}` }, executable_path: '/bin/sh',
+    } },
+  }));
+  const file = (count: number) => new Blob(lines.slice(0, count).map(line => `${line}\n`));
+  const prefix = await loadCapture(file(3));
+  const cap = await loadCapture(file(lines.length), undefined, prefix);
+  const idByPlist = new Map(cap.model.persistence.map(item => [item.plistPath, item.id]));
+  const expected = registrations.map(({ name, status }) => {
+    const path = plist(name);
+    return { key: `i:${idByPlist.get(path)}`, status, note: `Reviewed ${name}`, path };
+  });
+  const report = build({ loaded: new Map([['fp', cap]]),
+    verdicts: expected.map(({ key, status, note }) => verdict('fp', key, status, note)) });
+  const items = rows(report).filter(row => row.kind === 'persistence');
+
+  expect(items).toHaveLength(registrations.length);
+  expect(items.map(row => ({ key: row.key, status: row.verdict?.status, note: row.verdict?.note, path: row.launchItems[0]?.plistPath })))
+    .toEqual(expect.arrayContaining(expected));
+  expect(new Set(items.map(row => row.key)).size).toBe(registrations.length);
+  expect(prefix.model.persistence.map(item => item.id)).toEqual(['btm:0', 'btm:7', 'btm:8']);
+  expect(idByPlist.get(plist('explicit-zero'))).toBe('btm:0');
+  expect(idByPlist.get(plist('repeated-second'))).toBe('btm:7');
+  expect(idByPlist.get(plist('unique'))).toBe('btm:8');
+  expect(cap.reload?.launchItemKeys).toEqual(new Map([
+    ['i:btm:0', `i:${idByPlist.get(plist('missing-first'))}`],
+    ['i:btm:7', `i:${idByPlist.get(plist('repeated-first'))}`],
+  ]));
 });
 
 test('file events are capped at 20 shown, with the total', () => {

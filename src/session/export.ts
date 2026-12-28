@@ -86,7 +86,8 @@ const isCount = (x: unknown): boolean => typeof x === 'number' && Number.isFinit
 /** The screens read these fields without checking: a hand-edited file must not get past here with them wrong. */
 const validVerdict = (r: Record<string, unknown>): boolean => {
   const sn = r.snapshot;
-  return STATUSES.includes(r.status as string) && isObj(sn) && typeof sn.name === 'string' && isStrings(sn.ruleIds) &&
+  return STATUSES.includes(r.status as string) && (r.statusUpdated === undefined || nullableString(r.statusUpdated)) &&
+    isObj(sn) && typeof sn.name === 'string' && isStrings(sn.ruleIds) &&
     nullableString(sn.path) && (sn.args === null || isStrings(sn.args)) &&
     SEVERITIES.includes(sn.severity) && nullableString(sn.startTime);
 };

@@ -2,16 +2,16 @@ import { describe, expect, it } from 'vitest';
 import type { LoadedCapture } from '../src/ingest/load';
 import type { FileOp } from '../src/model/types';
 import { analyze } from '../src/rules/engine';
-import { allTimelineEvents, type TimelineEvent } from '../src/ui/timeline';
+import { allTimelineEvents, processTimeline, type TimelineEvent } from '../src/ui/timeline';
 import { defaultAnchor, nearby, NEARBY_WINDOWS, pickShown } from '../src/ui/nearby';
-import { capture, img, op, proc } from './synth';
+import { capture, img, op, persistenceItem, proc } from './synth';
 
 const T0 = Date.parse('2026-11-12T00:00:10.000Z');
 const at = (s: number) => new Date(T0 + (s - 10) * 1000).toISOString();
 const wr = (path: string, s: number, seq: number, kind: FileOp['kind'] = 'write'): FileOp => ({ ...op(kind, path, seq), time: at(s) });
 
-function load(procs: ReturnType<typeof proc>[]): LoadedCapture {
-  const m = capture(procs);
+function load(procs: ReturnType<typeof proc>[], persistence?: ReturnType<typeof persistenceItem>[]): LoadedCapture {
+  const m = capture(procs, persistence);
   return { fingerprint: 'f', fileName: 'x', size: 0, model: m, analysis: analyze(m) };
 }
 const ev = (cap: LoadedCapture, key: string): TimelineEvent => {
@@ -50,6 +50,24 @@ describe('nearby', () => {
     const r = nearby(cap, ev(cap, '1:1:op:2'), 5_000);
     expect(r.groups).toEqual([]);
     expect(r.total).toBe(0);
+  });
+
+  it('leaves out copies of the anchor launch item without hiding a separate simultaneous registration', () => {
+    const item = persistenceItem({ id: 'btm:7', seq: 7, time: at(10), emitter: '100:1', app: '200:1', plistPath: '/tmp/foo.plist' });
+    const other = { ...item, id: 'btm:7:2', emitter: '200:1', app: null };
+    const cap = load([proc('100:1', []), proc('200:1', [])], [item, other]);
+    const r = nearby(cap, ev(cap, '100:1:btm:btm:7'), 5_000);
+    expect(r.total).toBe(1);
+    expect(r.groups[0]?.events).toMatchObject([{ e: { launchItem: other }, offsetMs: 0, samePath: true }]);
+  });
+
+  it('leaves out the parent spawn for a fork anchor and keeps a sibling spawn with the same sequence', () => {
+    const child = (id: string) => proc(id, [img({ token: id, time: at(10), seq: 7, inherited: true })], { forkParent: '100:1' });
+    const cap = load([proc('100:1', []), child('200:1'), child('300:1')]);
+    const anchor = processTimeline(cap, '200:1', false).events.find(event => event.kind === 'fork')!;
+    const r = nearby(cap, anchor, 5_000);
+    expect(r.total).toBe(1);
+    expect(r.groups[0]?.events.map(x => x.e.key)).toEqual(['100:1:spawn:300:1']);
   });
 
   it('marks an unrelated process unlinked and a parent linked', () => {
