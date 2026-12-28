@@ -20,8 +20,19 @@ export function latestImage(p: Process): Image | undefined {
 
 /** The image a process was running at `seq`: its latest image with seq <= `seq`, else its first. */
 export function imageAt(p: Process, seq: number): Image | undefined {
-  for (let i = p.images.length - 1; i >= 0; i--) if (p.images[i]!.seq <= seq) return p.images[i];
-  return p.images[0];
+  const { images } = p;
+  const last = latestImage(p);
+  if (!last || last.seq <= seq) return last;
+
+  // Exec history is ordered by sequence. Find the first image strictly after seq.
+  let low = 0;
+  let high = images.length - 1;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (images[mid]!.seq <= seq) low = mid + 1;
+    else high = mid;
+  }
+  return images[Math.max(0, low - 1)];
 }
 
 /** Canonical form for path matching only: /private/{tmp,var,etc} -> /{tmp,var,etc}; /users/ -> /Users/. */
