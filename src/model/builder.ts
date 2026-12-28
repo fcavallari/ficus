@@ -47,13 +47,15 @@ function seqGaps(events: NormEvent[]): { missing: number; runs: number } {
  * the messages of each of its ES clients, so one trace holds several sequences that start over.
  */
 export class ModelBuilder {
-  private events: NormEvent[] = [];
+  private events: (NormEvent & { recordIndex: number })[] = [];
   private lines = 0;
   private badLines = 0;
   private processes = new Map<ProcId, Process>();
   private tokenIndex = new Map<string, ProcId>();
   private latestByPid = new Map<number, Process>();
   private persistence: CaptureModel['persistence'] = [];
+  /** Maps input record positions to launch-item IDs after replaying in event order. */
+  readonly persistenceRecordIds = new Map<number, string>();
   private otherEvents = new Map<string, number>();
   private kinds = new Map<string, number>();
 
@@ -61,7 +63,7 @@ export class ModelBuilder {
     this.lines++;
     const ev = parseLine(line);
     if (ev === 'bad') this.badLines++;
-    else if (ev !== null) this.events.push(ev);
+    else if (ev !== null) this.events.push(Object.assign(ev, { recordIndex: this.lines }));
   }
 
   finish(): CaptureModel {
@@ -144,7 +146,7 @@ export class ModelBuilder {
     if (!list.some(c => c.imgIndex === imgIndex)) list.push({ ...ids, seq, time, imgIndex });
   }
 
-  private apply(ev: NormEvent): void {
+  private apply(ev: NormEvent & { recordIndex: number }): void {
     const p = this.ensure(ev.proc, ev.seq, ev.time);
     // Before an exec pushes its target: the emitter's token belongs to the image it ran until then.
     this.noteIds(p, ev.proc, ev.seq, ev.time);
@@ -193,11 +195,13 @@ export class ModelBuilder {
       }
       case 'btm_add': case 'btm_remove': {
         const b = ev.btm!;
+        const id = 'btm:' + ev.seq;
         // The embedded instigator and app are process objects like any other: register them.
         if (b.instigator) this.noteIds(this.ensure(b.instigator, ev.seq, ev.time), b.instigator, ev.seq, ev.time);
         if (b.app) this.noteIds(this.ensure(b.app, ev.seq, ev.time), b.app, ev.seq, ev.time);
+        this.persistenceRecordIds.set(ev.recordIndex, id);
         this.persistence.push({
-          id: 'btm:' + ev.seq, kind: ev.kind === 'btm_add' ? 'add' : 'remove',
+          id, kind: ev.kind === 'btm_add' ? 'add' : 'remove',
           plistPath: b.plistPath, executablePath: b.executablePath, appPath: b.appPath,
           time: ev.time, seq: ev.seq, itemType: b.itemType, emitter: p.id,
           instigatorToken: b.instigatorToken, appToken: b.appToken, instigator: null, app: null, creator: null,

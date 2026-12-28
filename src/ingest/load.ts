@@ -13,6 +13,8 @@ export interface LoadedCapture {
   contentHash?: string;
   model: CaptureModel;
   analysis: Analysis;
+  /** Old launch-item keys on a verified reload. A missing record maps to null. */
+  reload?: { launchItemKeys: Map<string, string | null> };
 }
 
 export type ProgressFn = (bytes: number, total: number) => void;
@@ -48,6 +50,23 @@ export async function loadCapture(blob: Blob, onProgress?: ProgressFn, previous?
   if (previousHash && previous && !matchesPrevious && identity === previous.fingerprint) {
     throw new Error('Reload could not verify this capture. The file was shortened or its earlier contents changed.');
   }
+  let reload: LoadedCapture['reload'];
+  if (matchesPrevious && previous) {
+    const launchItemKeys = new Map<string, string | null>();
+    // Mac Monitor's launch-item IDs use sorted event positions, which can shift when an earlier event arrives late.
+    if (previous.size < blob.size && model.stats.seqGaps === undefined && builder.persistenceRecordIds.size > 0) {
+      const prefix = blob.slice(0, previous.size);
+      const prefixStream = await detectLayout(prefix) === 'objects' ? streamObjects : streamLines;
+      const prefixBuilder = new ModelBuilder();
+      await prefixStream(prefix, record => prefixBuilder.addLine(record));
+      prefixBuilder.finish();
+      for (const [recordIndex, oldId] of prefixBuilder.persistenceRecordIds) {
+        const newId = builder.persistenceRecordIds.get(recordIndex);
+        if (oldId !== newId) launchItemKeys.set(`i:${oldId}`, newId === undefined ? null : `i:${newId}`);
+      }
+    }
+    reload = { launchItemKeys };
+  }
   return {
     fingerprint: identity,
     fileName: (blob as File).name ?? '',
@@ -55,6 +74,7 @@ export async function loadCapture(blob: Blob, onProgress?: ProgressFn, previous?
     contentHash: hash.hex(),
     model,
     analysis: analyze(model),
+    ...(reload ? { reload } : {}),
   };
 }
 

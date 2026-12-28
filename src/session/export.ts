@@ -25,6 +25,16 @@ export interface SessionExport {
 
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
+/** Verdict keys only describe the capture revision that produced them. */
+export function checkExportCaptures(captures: readonly CaptureRec[], loaded?: ReadonlyMap<string, LoadedCapture>): void {
+  for (const rec of captures) {
+    const cap = loaded?.get(rec.fingerprint);
+    if (cap?.contentHash !== undefined && (cap.size !== rec.size || cap.contentHash !== rec.contentHash)) {
+      throw new Error('A capture changed in another tab. Reload it before exporting.');
+    }
+  }
+}
+
 /** What replaces each argument after argv[0] when the export is asked to redact command lines. */
 export const REDACTED = '[redacted]';
 export const redactArgv = (args: string[] | null): string[] | null => (args === null ? null : args.map((a, i) => (i === 0 ? a : REDACTED)));
@@ -39,6 +49,7 @@ export async function exportSession(
 ): Promise<SessionExport> {
   const saved = await store.readSession(sessionId);
   if (!saved) throw new Error(`no such session: ${sessionId}`);
+  checkExportCaptures(saved.captures, loaded);
   const { session } = saved;
   const captures = saved.captures.sort((a, b) => cmp(a.fingerprint, b.fingerprint));
   const redact = (sn: VerdictSnapshot): VerdictSnapshot => (opts.redactArgs ? { ...sn, args: redactArgv(sn.args) } : sn);
