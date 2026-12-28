@@ -214,7 +214,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
 
   // Synchronous mirrors: async actions must see the session that is open NOW, not the one they were created in.
   const sessionId = useRef<string | null>(null);
-  const openRequest = useRef<{ id: string } | null>(null);
+  const openRequest = useRef<{ id: string; routineRevision: number } | null>(null);
   /** Bumped whenever the open session changes to invalidate its capture loads. */
   const gen = useRef(0);
   /** Aborted (and replaced) with each bump of `gen`: stops the workers still parsing for the session that was left. */
@@ -536,15 +536,21 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
 
   const openSession = useCallback(async (id: string, acquire?: CaptureSource) => {
     if (sessionMutations.current.has(id)) return;
-    const request = { id };
+    const request = { id, routineRevision: 0 };
     openRequest.current = request;
     const saving = pendingEdits.current.get(id);
     let s: Session | undefined;
     let recs: CaptureRec[]; let vs: Verdict[]; let rs: RoutineRec[];
     try {
       s = (await store.listSessions()).find(x => x.id === id);
-      if (!s) return;
+      if (!s || openRequest.current !== request) return;
+      let routineRevision = request.routineRevision;
       [recs, vs, rs] = await Promise.all([store.listCaptures(id), store.listVerdicts(id), store.listRoutine(id)]);
+      // A mark can commit after the routine read starts, even while this session is closed.
+      while (openRequest.current === request && routineRevision !== request.routineRevision) {
+        routineRevision = request.routineRevision;
+        rs = await store.listRoutine(id);
+      }
     } catch (e) { report('Could not open the session', e); return; }
     if (openRequest.current !== request) return;
     gen.current++;   // loads still running for the previous session are now stale: stop their workers
@@ -770,6 +776,15 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     return undefined;
   }, []);
 
+  const publishRoutineChange = useCallback((id: string, key: string, mark: RoutineRec | null) => {
+    const opening = openRequest.current;
+    if (opening?.id === id) opening.routineRevision++;
+    if (sessionId.current === id) setRoutine(list => {
+      const others = list.filter(r => r.programKey !== key);
+      return mark ? [...others, mark] : others;
+    });
+  }, []);
+
   const addRoutine = useCallback(async (img: Image): Promise<boolean> => {
     const sid = sessionId.current;
     const key = programKey(img);
@@ -788,20 +803,22 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     }
     if (warn.length > 0 && !window.confirm(`${warn.join(' ')} Mark it anyway?`)) return false;
     const rec: RoutineRec = { sessionId: sid, programKey: key, label: name, added: now() };
-    const error = await queueEdit(sid, state, [`routine:${key}`], signal => store.addRoutine(rec, signal));
+    const error = await queueEdit(sid, state, [`routine:${key}`], signal => store.addRoutine(rec, signal), error => {
+      if (!error) publishRoutineChange(sid, key, rec);
+    });
     if (error) { report('Could not save the routine mark', error); return false; }
-    if (sessionId.current === sid) setRoutine(list => [...list.filter(r => r.programKey !== key), rec]);
     return true;
-  }, [store, queueEdit, report]);
+  }, [store, queueEdit, publishRoutineChange, report]);
 
   const removeRoutine = useCallback(async (key: string) => {
     const sid = sessionId.current;
     const state = verdictState.current;
     if (!sid || !state || sessionMutations.current.has(sid)) return;
-    const error = await queueEdit(sid, state, [`routine:${key}`], signal => store.removeRoutine(sid, key, signal));
+    const error = await queueEdit(sid, state, [`routine:${key}`], signal => store.removeRoutine(sid, key, signal), error => {
+      if (!error) publishRoutineChange(sid, key, null);
+    });
     if (error) { report('Could not remove the routine mark', error); return; }
-    if (sessionId.current === sid) setRoutine(list => list.filter(r => r.programKey !== key));
-  }, [store, queueEdit, report]);
+  }, [store, queueEdit, publishRoutineChange, report]);
 
   const dismissStoreError = useCallback(() => { setStoreError(null); }, []);
 

@@ -655,6 +655,52 @@ test('addRoutine refuses an image without identity and asks before a risky one',
   expect(await store.listRoutine(sessionId)).toHaveLength(1);
 });
 
+test.each(['addition', 'removal'] as const)('reopening a session keeps a routine mark %s committed during the read', async change => {
+  const store = await openStore();
+  const sid = await openWith(store);
+  const image = img({ path: '/Applications/Foo.app/Contents/MacOS/Foo', signingId: 'com.foo', teamId: 'ABCDE12345' });
+  const key = programKey(image);
+  const unrelated = { sessionId: sid, programKey: 'com.bar|-|/Applications/Bar.app', label: 'Bar', added: 't' };
+  await store.addRoutine(unrelated);
+  if (change === 'removal') await act(async () => { await ctx.addRoutine(image); });
+
+  let releaseWrite!: () => void;
+  const writeGate = new Promise<void>(resolve => { releaseWrite = resolve; });
+  if (change === 'addition') {
+    const add = store.addRoutine;
+    vi.spyOn(store, 'addRoutine').mockImplementationOnce(async (...args) => { await writeGate; return add(...args); });
+  } else {
+    const remove = store.removeRoutine;
+    vi.spyOn(store, 'removeRoutine').mockImplementationOnce(async (...args) => { await writeGate; return remove(...args); });
+  }
+  let readStarted!: () => void;
+  let releaseRead!: () => void;
+  const snapshotTaken = new Promise<void>(resolve => { readStarted = resolve; });
+  const readGate = new Promise<void>(resolve => { releaseRead = resolve; });
+  const list = store.listRoutine;
+  vi.spyOn(store, 'listRoutine').mockImplementationOnce(async id => {
+    const snapshot = await list(id);
+    readStarted();
+    await readGate;
+    return snapshot;
+  });
+
+  let write!: Promise<boolean | void>;
+  let reopen!: Promise<void>;
+  act(() => {
+    write = change === 'addition' ? ctx.addRoutine(image) : ctx.removeRoutine(key);
+    ctx.closeSession();
+    reopen = ctx.openSession(sid);
+  });
+  await snapshotTaken;
+  await act(async () => { releaseWrite(); await write; });
+  await act(async () => { releaseRead(); await reopen; });
+
+  const keys = new Set(change === 'addition' ? [unrelated.programKey, key] : [unrelated.programKey]);
+  expect(new Set((await store.listRoutine(sid)).map(mark => mark.programKey))).toEqual(keys);
+  expect(ctx.routineKeys).toEqual(keys);
+});
+
 test('selectProc and showInTree', async () => {
   await withSession();
   act(() => { ctx.selectProc('1:1'); });
