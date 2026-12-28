@@ -6,7 +6,7 @@ import type { Image } from '../src/model/types';
 import type { FixtureName } from './fixtures';
 import { count, item, model, queued, rules, sev } from './helpers';
 import { realDescribe, realTest } from './real';
-import { apple, img, synth } from './synth';
+import { apple, capture, img, proc, synth } from './synth';
 
 realDescribe('es-lab must flag', () => {
   test('fake prompt high', () => expect(sev('es-lab.jsonl', x => x.p?.pid === 40753)).toBe('high'));
@@ -106,6 +106,36 @@ test('queues a process with more findings than fit in one function call', () => 
   expect(queue).toHaveLength(1);
   expect(queue[0]!.findings).toHaveLength(findingCount);
   expect(queue[0]!.sortSeq).toBe(1);
+});
+
+test('flagged chains visit original-parent links linearly', () => {
+  const count = 1_000;
+  let reads = 0;
+  const processes = Array.from({ length: count }, (_, i) => {
+    const parent = i === 0 ? null : `${99 + i}:1`;
+    const p = proc(`${100 + i}:1`, [img({ signingId: null })]);
+    Object.defineProperty(p, 'originalParent', { get() { reads++; return parent; } });
+    return p;
+  });
+  const unsigned = RULES.filter(rule => rule.id === 'unsigned');
+
+  const { queue } = analyze(capture(processes), unsigned);
+
+  expect(queue.flatMap(q => q.members)).toHaveLength(count);
+  expect(queue.flatMap(q => q.inFlaggedChain ? q.members : [])).toHaveLength(count - 1);
+  expect(reads).toBeLessThan(count * 10);
+});
+
+test('flagged chains cross ghosts and count only other sources in a cycle', () => {
+  const source = proc('100:1', [img({ signingId: null })], { originalParent: '200:1' });
+  const ghost = proc('200:1', [], { ghost: true, originalParent: source.id });
+  const recon = proc('300:1', [apple('/usr/bin/whoami', ['whoami'])], { originalParent: ghost.id });
+  const selected = RULES.filter(rule => rule.id === 'unsigned' || rule.id === 'recon');
+  const inChain = (queue: ReturnType<typeof analyze>['queue']) => queue.filter(q => q.inFlaggedChain).flatMap(q => q.members).sort();
+
+  expect(inChain(analyze(capture([source, ghost, recon]), selected).queue)).toEqual([recon.id]);
+  const otherSource = proc(ghost.id, [img({ signingId: null })], { originalParent: source.id });
+  expect(inChain(analyze(capture([source, otherSource, recon]), selected).queue)).toEqual([source.id, otherSource.id, recon.id]);
 });
 
 describe('odd-location strong/weak split', () => {
