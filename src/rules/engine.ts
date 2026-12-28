@@ -166,10 +166,12 @@ export function analyze(m: CaptureModel, rules: Rule[] = RULES): Analysis {
     }
     const fs = ordered(list);
     findings.set(id, fs);
+    let sortSeq = Infinity;
+    for (const hit of list) sortSeq = Math.min(sortSeq, hit.seq);
     queue.push({
       key: `p:${id}`, kind: 'process', procId: id, persistenceId: null,
       severity: maxSeverity(list), findings: fs, inFlaggedChain: chain, reconBurst: burst.has(id), members: [id],
-      sortSeq: Math.min(...list.map(h => h.seq)),
+      sortSeq,
     });
   }
   queue.sort((a, b) => RANK[b.severity] - RANK[a.severity] || a.sortSeq - b.sortSeq);

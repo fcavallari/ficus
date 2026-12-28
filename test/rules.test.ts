@@ -95,6 +95,19 @@ realDescribe('shlayer', () => {
 const analyzed = (i: Image) => analyze(synth([i]));
 const queuedRules = (i: Image) => analyzed(i).queue[0]?.findings.map(f => f.ruleId) ?? [];
 
+test('queues a process with more findings than fit in one function call', () => {
+  const findingCount = 150_000;
+  const unsigned = RULES.filter(rule => rule.id === 'unsigned');
+  const images = Array.from({ length: findingCount }, (_, i) =>
+    img({ signingId: null, seq: findingCount - i }));
+
+  const { queue } = analyze(synth(images), unsigned);
+
+  expect(queue).toHaveLength(1);
+  expect(queue[0]!.findings).toHaveLength(findingCount);
+  expect(queue[0]!.sortSeq).toBe(1);
+});
+
 describe('odd-location strong/weak split', () => {
   test('ad-hoc tool under ~/.cargo is context-only outside a chain', () => {
     const a = analyzed(img({ path: '/Users/u/.cargo/bin/yr', signingId: 'yr', csFlags: 0x2 }));
