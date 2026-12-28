@@ -42,6 +42,24 @@ test('a capture under 200 lines changes identity while it grows, and keeps it on
   expect(await fp(long.slice(0, 250))).toBe(await fp(long));
 });
 
+test('manual re-add preserves the identity of a unique verified short prefix', async () => {
+  const lab = readLines('synthetic-lab.jsonl');
+  const file = (lines: number) => new Blob([lab.slice(0, lines).join('\n') + '\n']);
+  const previous = await loadCapture(file(2));
+  const grown = await loadCapture(file(4));
+  expect(grown.fingerprint).not.toBe(previous.fingerprint);
+
+  const readded = await loadCapture(file(4), undefined, { candidates: [previous] });
+  expect(readded.fingerprint).toBe(previous.fingerprint);
+  expect(readded.reload).toBeDefined();
+  expect(readded.model.stats.events).toBe(4);
+
+  const other = await loadCapture(file(3));
+  const ambiguous = await loadCapture(file(4), undefined, { candidates: [previous, other] });
+  expect(ambiguous.fingerprint).toBe(grown.fingerprint);
+  expect(ambiguous.reload).toBeUndefined();
+});
+
 realTest('loadCapture on es-lab', async () => {
   const c = await loadCapture(new Blob([fs.readFileSync(fixture('es-lab.jsonl'))]));
   expect(c.model.stats.events).toBe(11610);
