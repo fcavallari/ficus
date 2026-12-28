@@ -71,8 +71,9 @@ export async function loadCapture(blob: Blob, onProgress?: ProgressFn, baseline?
   let reload: LoadedCapture['reload'];
   if (matchesPrevious && previous) {
     const launchItemKeys = new Map<string, string | null>();
-    // Mac Monitor's launch-item IDs use sorted event positions, which can shift when an earlier event arrives late.
-    if (previous.size < blob.size && model.stats.seqGaps === undefined && builder.persistenceRecordIds.size > 0) {
+    // Late Mac Monitor events can shift sorted positions. A repeated sequence can also move the old key to a new record.
+    const keysCanShift = model.stats.seqGaps === undefined || model.persistence.some(item => item.id !== `btm:${item.seq}`);
+    if (previous.size < blob.size && keysCanShift && builder.persistenceRecordIds.size > 0) {
       const prefix = blob.slice(0, previous.size);
       const prefixStream = await detectLayout(prefix) === 'objects' ? streamObjects : streamLines;
       const prefixBuilder = new ModelBuilder();

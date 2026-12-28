@@ -74,7 +74,11 @@ export class ModelBuilder {
     if (byMachTime) events.forEach((e, i) => { e.seq = i; });
     // Only an eslogger capture has one sequence to check; a Mac Monitor trace was renumbered by mach_time just above.
     const gaps = byMachTime ? null : seqGaps(events);
-    for (const ev of events) this.apply(ev);
+    const lastLaunchRecord = new Map<number, number>();
+    for (const ev of events) {
+      if (ev.kind === 'btm_add' || ev.kind === 'btm_remove') lastLaunchRecord.set(ev.seq, ev.recordIndex);
+    }
+    for (const ev of events) this.apply(ev, lastLaunchRecord);
     const first = events[0];
     const last = events[events.length - 1];
     const stats: CaptureStats = {
@@ -146,7 +150,7 @@ export class ModelBuilder {
     if (!list.some(c => c.imgIndex === imgIndex)) list.push({ ...ids, seq, time, imgIndex });
   }
 
-  private apply(ev: NormEvent & { recordIndex: number }): void {
+  private apply(ev: NormEvent & { recordIndex: number }, lastLaunchRecord: ReadonlyMap<number, number>): void {
     const p = this.ensure(ev.proc, ev.seq, ev.time);
     // Before an exec pushes its target: the emitter's token belongs to the image it ran until then.
     this.noteIds(p, ev.proc, ev.seq, ev.time);
@@ -195,7 +199,9 @@ export class ModelBuilder {
       }
       case 'btm_add': case 'btm_remove': {
         const b = ev.btm!;
-        const id = 'btm:' + ev.seq;
+        // Missing sequences share the placeholder 0. Old lookups resolved a shared key to its last record.
+        const base = `btm:${ev.seq}`;
+        const id = lastLaunchRecord.get(ev.seq) === ev.recordIndex ? base : `${base}:${ev.recordIndex}`;
         // The embedded instigator and app are process objects like any other: register them.
         if (b.instigator) this.noteIds(this.ensure(b.instigator, ev.seq, ev.time), b.instigator, ev.seq, ev.time);
         if (b.app) this.noteIds(this.ensure(b.app, ev.seq, ev.time), b.app, ev.seq, ev.time);

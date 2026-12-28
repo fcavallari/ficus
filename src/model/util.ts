@@ -80,7 +80,7 @@ export const itemTypeName = (t: number | null): string => (t !== null ? ITEM_TYP
 
 const itemsById = new WeakMap<PersistenceItem[], Map<string, PersistenceItem>>();
 
-/** The launch item with this id (`btm:<seq>`), through an index built once per capture instead of a scan per lookup. */
+/** The launch item with this id, through an index built once per capture instead of a scan per lookup. */
 export function persistenceItem(m: CaptureModel, id: string | null): PersistenceItem | undefined {
   if (id === null) return undefined;
   let idx = itemsById.get(m.persistence);
