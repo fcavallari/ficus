@@ -2843,6 +2843,48 @@ test.each(['process', 'launch item'] as const)('Reload keeps the saved review on
   }
 });
 
+test('Reload keeps an older Suspicious verdict and both notes when a late exec merges two processes', async () => {
+  const name = 'synthetic-lab.jsonl';
+  const process = (pidversion: number) => ({ audit_token: { pid: 800, pidversion }, executable: { path: '/bin/zsh' } });
+  const beforeExec = process(1);
+  const afterExec = process(2);
+  const record = (machTime: number, emitter: object, event: object) => JSON.stringify({
+    telemetry_version: '1', mach_time: machTime, process: emitter, event,
+  }) + '\n';
+  const write = { write: { target: { path: '/tmp/output' } } };
+  const initial = record(200, beforeExec, write) + record(300, afterExec, write);
+  const file = (contents: string) => new NodeFile([contents], name) as unknown as File;
+  const handle = fileHandle(name);
+  handle.getFile.mockResolvedValueOnce(file(initial)).mockResolvedValue(file(initial + record(100, beforeExec, { exec: { target: afterExec } })));
+  handleBrowser([handle]);
+  runLoadMock.mockImplementation((input, progress, _signal, previous) => loadCapture(input, progress, previous));
+
+  const store = await openStore();
+  const sid = await openWith(store);
+  await user.click(screen.getByRole('button', { name: 'Choose capture files' }));
+  await headerShows('2 events');
+  const fingerprint = ctx.active!;
+  const now = Date.now();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(now);
+    await act(async () => { await ctx.setVerdict('800:1', 'confirmed', 'Suspicious first image'); });
+    vi.setSystemTime(now + 1000);
+    await act(async () => { await ctx.setNote('800:2', 'Later image note', fingerprint); });
+  } finally { vi.useRealTimers(); }
+  expect(await store.listVerdicts(sid)).toMatchObject([
+    { procKey: '800:1', status: 'confirmed' }, { procKey: '800:2', status: 'unreviewed' },
+  ]);
+
+  await act(async () => { await ctx.reloadCaptures([fingerprint]); });
+  await headerShows('3 events');
+  expect(ctx.capture?.model.tokenIndex.get('800:2')).toBe('800:1');
+  const merged = { procKey: '800:1', status: 'confirmed', note: 'Later image note\n\nSuspicious first image' };
+  expect(await store.listVerdicts(sid)).toMatchObject([merged]);
+  expect(ctx.verdicts.get('800:1')).toMatchObject(merged);
+  expect(ctx.verdicts.has('800:2')).toBe(false);
+});
+
 test.each(['picker', 'drop'] as const)('manual re-add through the %s moves the note with its launch item', async method => {
   const name = 'synthetic-lab.jsonl';
   const emitter = { audit_token: { pid: 900, pidversion: 1 } };

@@ -12,7 +12,9 @@ export interface VerdictSnapshot { name: string; path: string | null; args: stri
   ruleIds: string[]; severity: Severity | null; startTime: string | null }
 /** `procKey` is the process's ProcId (its first token). */
 export interface Verdict { sessionId: string; fingerprint: string; procKey: string; status: Status;
-  note: string; updated: string; snapshot: VerdictSnapshot }
+  note: string; updated: string; snapshot: VerdictSnapshot;
+  /** The revision of the last status write. Null for notes without a status write, absent in older saves. */
+  statusUpdated?: string | null }
 export interface VerdictWrite { verdict: Verdict; previousStatus: Status }
 export interface RoutineRec { sessionId: string; programKey: string; label: string; added: string }
 
@@ -88,11 +90,28 @@ const abortTransaction = (tx: { abort(): void }): void => {
 const sameCaptureRevision = (current: CaptureRevision | undefined, expected: CaptureRevision): boolean =>
   current?.size === expected.size && current.contentHash === expected.contentHash;
 
+function statusRevision(verdict: Verdict | undefined): string | null {
+  if (!verdict) return null;
+  if (verdict.statusUpdated !== undefined) return verdict.statusUpdated;
+  // Older rows record only the last edit. A reviewed status is the evidence of a status write.
+  return verdict.status === 'unreviewed' ? null : verdict.updated;
+}
+
+/** Start local revisions after the verdicts in a backup, even if its clock was ahead. */
+function importedRevision(updated: string, verdicts: readonly Verdict[]): string {
+  let latest = Date.parse(updated);
+  for (const verdict of verdicts) {
+    const revision = Date.parse(statusRevision(verdict) ?? '');
+    if (revision > latest) latest = revision;
+  }
+  return new Date(latest).toISOString();
+}
+
 function moveVerdicts(verdicts: Verdict[], resolveKey: (key: string) => string | null) {
   const moved: string[] = [];
-  const byKey = new Map<string, { verdict: Verdict; notes: Set<string> }>();
+  const byKey = new Map<string, { verdict: Verdict; notes: Set<string>; review: Verdict; statusUpdated: string | null }>();
   const destinations = new Set<string>();
-  // In a merged exec chain, keep the latest verdict and retain distinct notes from both former rows.
+  // Keep distinct notes in edit order and choose the merged status by its own revision.
   for (const verdict of verdicts.sort((a, b) => b.updated.localeCompare(a.updated))) {
     const procKey = resolveKey(verdict.procKey);
     if (procKey === null) throw new Error('Reload could not match a reviewed launch item to the updated capture.');
@@ -100,11 +119,20 @@ function moveVerdicts(verdicts: Verdict[], resolveKey: (key: string) => string |
       moved.push(verdict.procKey);
       destinations.add(procKey);
     }
-    const group = byKey.get(procKey) ?? { verdict: { ...verdict, procKey }, notes: new Set<string>() };
+    const statusUpdated = statusRevision(verdict);
+    const group = byKey.get(procKey) ?? { verdict: { ...verdict, procKey }, notes: new Set<string>(), review: verdict, statusUpdated };
+    // One transaction can restore several statuses. Prefer the surviving key on a tie, then the lowest key.
+    const winsTie = verdict.procKey === procKey || (group.review.procKey !== procKey && verdict.procKey < group.review.procKey);
+    if (statusUpdated !== null && (group.statusUpdated === null || statusUpdated > group.statusUpdated ||
+        (statusUpdated === group.statusUpdated && winsTie))) {
+      group.review = verdict;
+      group.statusUpdated = statusUpdated;
+    }
     if (verdict.note) group.notes.add(verdict.note);
     byKey.set(procKey, group);
   }
-  const remapped = [...byKey.values()].map(({ verdict, notes }) => ({ ...verdict, note: [...notes].join('\n\n') }));
+  const remapped = [...byKey.values()].map(({ verdict, notes, review, statusUpdated }) =>
+    destinations.has(verdict.procKey) ? { ...verdict, status: review.status, statusUpdated, note: [...notes].join('\n\n') } : verdict);
   return { moved, updated: remapped.filter(v => destinations.has(v.procKey)), verdicts: remapped };
 }
 
@@ -191,6 +219,7 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
         const current = await tx.objectStore('captures').get([first.sessionId, first.fingerprint]);
         if (!sameCaptureRevision(current, capture)) throw new CaptureRevisionChanged();
       }
+      const updated = nextUpdated(session.updated);
       const committed = await Promise.all(verdicts.map(async (verdict): Promise<VerdictWrite> => {
         const old = await rows.get([verdict.sessionId, verdict.fingerprint, verdict.procKey]);
         const previousStatus = old?.status ?? 'unreviewed';
@@ -198,13 +227,14 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
           verdict: {
             ...verdict,
             status: field === 'note' ? previousStatus : verdict.status,
+            statusUpdated: field === 'note' ? statusRevision(old) : updated,
             note: field === 'status' ? old?.note ?? '' : verdict.note,
           },
           previousStatus,
         };
       }));
       for (const { verdict } of committed) pending.push(rows.put(verdict));
-      pending.push(sessions.put({ ...session, updated: nextUpdated(session.updated) }));
+      pending.push(sessions.put({ ...session, updated }));
       await Promise.all(pending);
       return committed;
     } catch (e) {
@@ -335,7 +365,7 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
     listRoutine: async sessionId => (await conn()).getAll('routine', prefixRange(sessionId)),
     async importAll(sessionName, captures, verdicts, routine) {
       const t = now();
-      const s: Session = { id: newId(), name: sessionName, created: t, updated: t };
+      const s: Session = { id: newId(), name: sessionName, created: t, updated: importedRevision(t, verdicts) };
       const tx = (await conn()).transaction(['sessions', 'captures', 'verdicts', 'routine'], 'readwrite');
       const pending: Promise<unknown>[] = [tx.done];
       try {
@@ -360,7 +390,7 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
         const s = await tx.objectStore('sessions').get(id);
         if (!s) throw new Error(`no such session: ${id}`);
         if (expectedUpdated !== undefined && s.updated !== expectedUpdated) throw new SessionRevisionChanged();
-        pending.push(tx.objectStore('sessions').put({ ...s, updated: nextUpdated(s.updated) }));
+        pending.push(tx.objectStore('sessions').put({ ...s, updated: importedRevision(nextUpdated(s.updated), verdicts) }));
         pending.push(tx.objectStore('captures').delete(prefixRange(id)));
         pending.push(tx.objectStore('verdicts').delete(prefixRange(id)));
         pending.push(tx.objectStore('routine').delete(prefixRange(id)));

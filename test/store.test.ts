@@ -44,16 +44,70 @@ test('Reload merges reviews that now belong to one exec chain and can be retried
   const before = { ...rec(id, 'fp', 100), contentHash: 'before' };
   const after = { ...before, size: 200, contentHash: 'after' };
   await store.upsertCapture(before);
-  await store.setVerdicts([
-    { ...verdict(id, 'fp', '800:1', 'confirmed'), note: 'First image', updated: '2026-01-01' },
-    { ...verdict(id, 'fp', '800:2', 'benign'), note: 'Second image', updated: '2026-01-02' },
-  ]);
+  await store.setVerdict({ ...verdict(id, 'fp', '800:1', 'confirmed'), note: 'First image', updated: '2026-01-01' });
+  await store.setVerdict({ ...verdict(id, 'fp', '800:2', 'benign'), note: 'Second image', updated: '2026-01-02' });
 
   await store.reloadCapture(after, before, () => '800:1');
   await store.reloadCapture(after, before, () => { throw new Error('Already migrated'); });
   expect(await store.listVerdicts(id)).toMatchObject([
     { procKey: '800:1', status: 'benign', note: 'Second image\n\nFirst image' },
   ]);
+});
+
+test('a later status clear wins over a note-only edit on a previously reviewed process', async () => {
+  const { id } = await store.createSession('lab');
+  const before = { ...rec(id, 'fp', 100), contentHash: 'before' };
+  await store.upsertCapture(before);
+  const first = verdict(id, 'fp', '800:1', 'confirmed');
+  const second = { ...verdict(id, 'fp', '800:2', 'confirmed'), note: 'Second image', updated: '2026-01-02' };
+  await store.setVerdict(first);
+  await store.setVerdict(second);
+  await store.setVerdict({ ...second, status: 'unreviewed' }, undefined, 'status');
+  await store.setVerdict({ ...first, note: 'Later note on first image', updated: '2026-01-03' }, undefined, 'note');
+
+  await store.reloadCapture({ ...before, size: 200, contentHash: 'after' }, before, () => '800:1');
+  expect(await store.listVerdicts(id)).toMatchObject([
+    { procKey: '800:1', status: 'unreviewed', note: 'Later note on first image\n\nSecond image' },
+  ]);
+});
+
+test('Reload keeps a reviewed status when merging older backup rows without status revisions', async () => {
+  const before = { ...rec('backup', 'fp', 100), contentHash: 'before' };
+  const { id } = await store.importAll('lab', [before], [
+    { ...verdict('backup', 'fp', '800:1', 'confirmed'), note: 'Saved review', updated: '2026-01-01' },
+    { ...verdict('backup', 'fp', '800:2', 'unreviewed'), note: 'Newer note', updated: '2026-01-02' },
+  ], []);
+
+  await store.reloadCapture({ ...before, sessionId: id, size: 200, contentHash: 'after' }, before, () => '800:1');
+  expect(await store.listVerdicts(id)).toMatchObject([
+    { procKey: '800:1', status: 'confirmed', note: 'Newer note\n\nSaved review' },
+  ]);
+});
+
+test('a note edit cannot break a tie between statuses saved together', async () => {
+  const { id } = await store.createSession('lab');
+  const before = { ...rec(id, 'fp', 100), contentHash: 'before' };
+  await store.upsertCapture(before);
+  const first = { ...verdict(id, 'fp', '800:1', 'confirmed'), updated: '2026-01-01' };
+  const second = { ...verdict(id, 'fp', '800:2', 'benign'), updated: first.updated };
+  await store.setVerdicts([first, second]);
+  await store.setVerdict({ ...second, note: 'Later note', updated: '2026-01-02' }, undefined, 'note');
+
+  await store.reloadCapture({ ...before, size: 200, contentHash: 'after' }, before, () => '800:1');
+  expect(await store.listVerdicts(id)).toMatchObject([{ procKey: '800:1', status: 'confirmed', note: 'Later note' }]);
+});
+
+test.each(['import', 'replace'] as const)('a local status saved after %s wins over a backup from a later clock', async action => {
+  const before = { ...rec('backup', 'fp', 100), contentHash: 'before' };
+  const imported = { ...verdict('backup', 'fp', '800:1', 'confirmed'), statusUpdated: '2099-01-01T00:00:00.000Z' };
+  const { id } = action === 'import'
+    ? await store.importAll('lab', [before], [imported], [])
+    : await store.createSession('lab');
+  if (action === 'replace') await store.replaceAll(id, [before], [imported], []);
+  await store.setVerdict(verdict(id, 'fp', '800:2', 'benign'));
+
+  await store.reloadCapture({ ...before, sessionId: id, size: 200, contentHash: 'after' }, before, () => '800:1');
+  expect(await store.listVerdicts(id)).toMatchObject([{ procKey: '800:1', status: 'benign' }]);
 });
 
 test.each(['original', 'destination'] as const)('a Reload with a new fingerprint preserves a changed %s capture', async key => {
@@ -84,9 +138,10 @@ test('a failed verdict batch rolls back earlier members and the session timestam
   const first = verdict(s.id, 'fp', 'p1', 'benign');
   await store.setVerdict(first);
   const before = await store.listSessions();
+  const saved = await store.listVerdicts(s.id);
   const invalid = { ...verdict(s.id, 'fp', 'p2', 'confirmed'), procKey: {} as never };
   await expect(store.setVerdicts([{ ...first, status: 'confirmed' }, invalid])).rejects.toThrow();
-  expect(await store.listVerdicts(s.id)).toEqual([first]);
+  expect(await store.listVerdicts(s.id)).toEqual(saved);
   expect(await store.listSessions()).toEqual(before);
 });
 
