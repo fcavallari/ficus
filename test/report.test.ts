@@ -10,7 +10,7 @@ import { coverage } from '../src/ui/triage-model';
 import { readLines } from './fixtures';
 import { procByPid, queued } from './helpers';
 import { GEN, input, lab, strings, verdict } from './report-fixture';
-import { apple, capture, proc } from './synth';
+import { apple, capture, img, proc } from './synth';
 
 const build = (over: Parameters<typeof input>[0] = {}, redactArgs = false): Report =>
   buildReport(input(over), { redactArgs, generated: GEN });
@@ -246,6 +246,30 @@ test('redaction hides the dscl password everywhere', () => {
   expect(holds(build({}, false), 'labpass-not-real')).toBe(true);
   const imgs = rowOf(build({}, true), 7016).process!.images;
   expect(imgs[imgs.length - 1]!.args).toEqual(['dscl', '[redacted]', '[redacted]', '[redacted]', '[redacted]']);
+});
+
+test('redacted findings reuse the process argument list across execs', () => {
+  const count = 128;
+  const hidden = (i: number) => `private-value-${String(i).padStart(3, '0')}`;
+  const images = Array.from({ length: count }, (_, i) => img({
+    path: '/opt/example/demo-tool', seq: i + 1, signingId: null, args: ['demo-tool', hidden(i)],
+  }));
+  const cap = lab('fp', capture([proc('100:1', images)]));
+  const row = cap.analysis.queue[0]!;
+  expect(row.findings).toHaveLength(count);
+  for (const f of row.findings) f.evidence = `embedded:prefix${hidden(f.imgIndex!)}suffix`;
+  let reads = 0;
+  for (const image of images) {
+    const args = image.args;
+    Object.defineProperty(image, 'args', { get() { reads++; return args; } });
+  }
+
+  const report = build({ loaded: new Map([['fp', cap]]) }, true);
+
+  expect(rows(report)[0]!.findings.map(f => f.evidence)).toEqual(
+    Array.from({ length: count }, () => 'embedded:prefix[redacted]suffix'),
+  );
+  expect(reads).toBeLessThan(count * 20);
 });
 
 test('redaction reaches captures that are not loaded', () => {
