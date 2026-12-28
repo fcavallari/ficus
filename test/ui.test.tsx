@@ -1791,6 +1791,27 @@ test('undo restores a verdict committed by another tab after this tab read the s
   expect(await store.listVerdicts(sid)).toMatchObject([{ status: 'confirmed', note: 'From the other tab' }]);
 });
 
+test('undo rejects a verdict that another tab changed away and back', async () => {
+  const store = await openStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  await act(async () => { await ctx.toggleVerdict(id, 'confirmed'); });
+  const [original] = await store.listVerdicts(sid);
+  const otherTab = await openStore();
+  await otherTab.setVerdict({ ...original!, status: 'benign' });
+  const { verdict: newer } = await otherTab.setVerdict({ ...original!, status: 'confirmed', note: 'another tab reviewed it again' });
+  expect(newer.statusUpdated).not.toBe(original!.statusUpdated);
+
+  await act(async () => { await ctx.undoLastVerdict(); });
+
+  expect(await store.listVerdicts(sid)).toEqual([newer]);
+  expect(ctx.verdicts.get(id)).toEqual(newer);
+  expect(ctx.lastVerdict).toBeNull();
+  expect(ctx.storeError).toMatch(/could not undo.*verdict.*changed/i);
+  await expect(ctx.prepareExport(sid)(() => store.listVerdicts(sid))).resolves.toEqual([newer]);
+});
+
 test('write A succeeds then write B fails: the screen goes back to A, which is what the store holds', async () => {
   const { store, real, release } = await scriptedStore(['ok', 'fail']);
   const sid = await openWith(store);

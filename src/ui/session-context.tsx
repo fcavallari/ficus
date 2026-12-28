@@ -12,7 +12,7 @@ import { forgetCaptureFiles, handlesSupported, rememberCaptureFile, rememberedCa
 import { folderSupported, pickFolder, rememberedFolder, rememberFolder, type DirHandle } from '../session/folder';
 import { evictLru, MAX_LOADED_BYTES, touch } from '../session/lru';
 import { applyRoutine, isRiskyRoutine, NO_IDENTITY, programKey, routineImpact, type RoutineResult } from '../session/routine';
-import { CaptureRevisionChanged } from '../session/store';
+import { CaptureRevisionChanged, VerdictRevisionChanged } from '../session/store';
 import type { CaptureRec, CaptureRevision, RoutineRec, Session, Status, Store, Verdict, VerdictEdit, VerdictWrite } from '../session/store';
 import { fetchDevFixture } from './dev';
 import { DEFAULT_FILTERS, groupVerdictStatus, toggleStatus, type GroupVerdictStatus, type TriageFilters } from './triage-model';
@@ -24,8 +24,8 @@ type CaptureLoad = Sourced & { reloadFingerprint?: string };
 /** The last saved verdict toggle and the statuses Undo will restore. */
 export interface LastVerdict {
   procKey: string; fingerprint: string; from: GroupVerdictStatus; to: Status; name: string;
-  /** Every process the verdict was written to, with the status each had before; more than one for a grouped row. */
-  restore: { procKey: string; status: Status }[];
+  /** Each process's previous status and the revision Undo is allowed to replace. */
+  restore: { procKey: string; status: Status; expectedStatusRevision: string | null }[];
 }
 
 export interface SessionCtx {
@@ -252,13 +252,16 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   ): Promise<Error | null> => enqueue(id, state, async () => {
     let error: Error | null = null;
     try { await withStoreDeadline(write); } catch (e) { error = e instanceof Error ? e : new Error(String(e)); }
-    const failures = failedEdits.current.get(id) ?? new Map<string, Error>();
-    for (const key of fields) {
-      if (error) failures.set(key, error);
-      else failures.delete(key);
+    // A stale Undo is discarded, so it adds no unsaved edit that should block export.
+    if (!(error instanceof VerdictRevisionChanged)) {
+      const failures = failedEdits.current.get(id) ?? new Map<string, Error>();
+      for (const key of fields) {
+        if (error) failures.set(key, error);
+        else failures.delete(key);
+      }
+      if (failures.size > 0) failedEdits.current.set(id, failures);
+      else failedEdits.current.delete(id);
     }
-    if (failures.size > 0) failedEdits.current.set(id, failures);
-    else failedEdits.current.delete(id);
     settle?.(error);
     return error;
   }), [enqueue]);
@@ -684,7 +687,10 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   const save = useCallback((
     procIds: readonly ProcId[], fingerprint: string | undefined, field: VerdictEdit,
     change: (prev: Verdict | undefined, procId: ProcId) => { status: Status; note: string },
-    onCommitted?: (written: VerdictWrite[]) => void,
+    options?: {
+      onCommitted?: (written: VerdictWrite[]) => void;
+      expectedStatusRevisions?: ReadonlyMap<string, string | null>;
+    },
   ): Promise<Error | null> | undefined => {
     const { session: s, active, captures: caps, capRecs } = latest.current;
     const fp = fingerprint ?? active;
@@ -725,11 +731,14 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     return queueEdit(s.id, state, fields, async signal => {
       // Discarding a draft keeps the saved state, including any changes another tab made.
       if (field === 'note' && batch.every(v => v.note === (state.stored.get(storedVerdictKey(v))?.note ?? ''))) return;
-      written = batch.length === 1
+      written = batch.length === 1 && !options?.expectedStatusRevisions
         ? [await store.setVerdict(batch[0]!, signal, field, capture)]
-        : await store.setVerdicts(batch, signal, field, capture);
+        : await store.setVerdicts(batch, signal, field, capture, options?.expectedStatusRevisions);
     }, error => {
-      if (!error && written.length > 0) {
+      if (error instanceof VerdictRevisionChanged) {
+        for (const key of edits.keys()) state.stored.delete(key);
+        for (const verdict of error.verdicts) state.stored.set(storedVerdictKey(verdict), verdict);
+      } else if (!error && written.length > 0) {
         for (const { verdict } of written) state.stored.set(storedVerdictKey(verdict), verdict);
         const opening = openRequest.current;
         if (opening?.id === s.id) opening.verdictRevision++;
@@ -742,11 +751,12 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       });
       if (verdictState.current !== state) return;
       setAllVerdicts(state.latest);
-      if (error instanceof StoreTimeout) setStoreError('Could not confirm the verdict was saved (the store is not responding); it may still be saved.');
+      if (error instanceof VerdictRevisionChanged) report('Could not undo the verdict', error);
+      else if (error instanceof StoreTimeout) setStoreError('Could not confirm the verdict was saved (the store is not responding); it may still be saved.');
       else if (error) report('Could not save the verdict', error);
       else if (written.length > 0) {
         setSession(cur => (cur && cur.updated < updated ? { ...cur, updated } : cur));
-        onCommitted?.(written);
+        options?.onCommitted?.(written);
       }
     });
   }, [store, queueEdit, report]);
@@ -765,12 +775,15 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     const to = toggleStatus(groupVerdictStatus(covered, id => statuses.get(id) ?? 'unreviewed'), pressed);
     const generation = gen.current;
     const action = verdictAction.current + 1;
-    const done = save(covered, fp, 'status', prev => ({ status: to, note: prev?.note ?? '' }), written => {
+    const onCommitted = (written: VerdictWrite[]) => {
       if (gen.current !== generation || verdictAction.current !== action) return;
-      const restore = written.map(({ verdict, previousStatus }) => ({ procKey: verdict.procKey, status: previousStatus }));
+      const restore = written.map(({ verdict, previousStatus }) => ({
+        procKey: verdict.procKey, status: previousStatus, expectedStatusRevision: verdict.statusUpdated ?? null,
+      }));
       const { procKey, snapshot } = written[0]!.verdict;
       setLastVerdict({ procKey, fingerprint: fp, from: groupVerdictStatus(restore, member => member.status), to, name: snapshot.name, restore });
-    });
+    };
+    const done = save(covered, fp, 'status', prev => ({ status: to, note: prev?.note ?? '' }), { onCommitted });
     if (!done) return;
     verdictAction.current = action;
     setLastVerdict(null);
@@ -786,8 +799,12 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     setLastVerdict(null);
     if (lv.fingerprint === latest.current.active) selectKey(lv.procKey);
     const statuses = new Map(lv.restore.map(r => [r.procKey, r.status]));
-    const error = await save([...statuses.keys()], lv.fingerprint, 'status', (prev, id) => ({ status: statuses.get(id)!, note: prev?.note ?? '' }));
-    if (error && gen.current === generation && verdictAction.current === action) setLastVerdict(current => current ?? lv);
+    const expectedStatusRevisions = new Map(lv.restore.map(r => [r.procKey, r.expectedStatusRevision]));
+    const error = await save([...statuses.keys()], lv.fingerprint, 'status',
+      (prev, id) => ({ status: statuses.get(id)!, note: prev?.note ?? '' }), { expectedStatusRevisions });
+    if (error && !(error instanceof VerdictRevisionChanged) && gen.current === generation && verdictAction.current === action) {
+      setLastVerdict(current => current ?? lv);
+    }
   }, [save, selectKey]);
   const setNote = useCallback(async (procId: ProcId, note: string, fingerprint: string, ownerId: string, revision?: CaptureRevision) => {
     if (ownerId !== sessionId.current) return false;
