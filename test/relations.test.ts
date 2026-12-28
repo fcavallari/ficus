@@ -1,4 +1,5 @@
 import { expect, test } from 'vitest';
+import { buildModel } from '../src/model/builder';
 import { ancestry, childrenIndex, displayName, resolveRelations, type ParentMode } from '../src/model/relations';
 import type { CaptureModel, Process } from '../src/model/types';
 import { model, procByPid } from './helpers';
@@ -106,6 +107,47 @@ test('PID reuse: unseen older token of an in-capture fork child stays a ghost', 
 
 const DAEMON_START = '2025-12-01T09:00:00.000000Z';
 const IN_CAPTURE = '2026-01-01T10:00:00.123456Z';
+
+test.each([
+  { name: 'PID fallback leaves a ghost for an exited original parent', ppid: 1, exact: false },
+  { name: 'PID fallback leaves a ghost for an exited current parent', ppid: 500, exact: false },
+  { name: 'an exact parent token still links to the exited process', ppid: 500, exact: true },
+])('$name', ({ ppid, exact }) => {
+  const h = buildModel([
+    JSON.stringify({
+      version: 6, global_seq_num: 1, time: '2026-01-01T10:00:03Z', event: { exit: {} },
+      process: { audit_token: { pid: 500, pidversion: 1 }, start_time: '2026-01-01T10:00:01Z' },
+    }),
+    JSON.stringify({
+      version: 6, global_seq_num: 2, time: '2026-01-01T10:00:08Z', event: { exit: {} },
+      process: {
+        audit_token: { pid: 300, pidversion: 1 }, start_time: '2026-01-01T10:00:07Z', original_ppid: 500,
+        ppid,
+        ...(exact ? { parent_audit_token: { pid: 500, pidversion: 1 } } : {}),
+      },
+    }),
+  ]);
+  const child = h.processes.get('300:1')!;
+  const expected = exact ? '500:1' : 'ghost:500';
+  expect(h.processes.get(child.originalParent!)).toMatchObject({
+    pid: 500, id: expected, ghost: !exact,
+  });
+  if (ppid === 500) expect(child.currentParent).toBe(expected);
+});
+
+test.each([
+  { exitTime: '2026-01-01T10:00:00.123455Z', expected: 'ghost:500' },
+  { exitTime: '2026-01-01T10:00:00.123456000Z', expected: '500:1' },
+  { exitTime: '2026-01-01T10:00:00.123457Z', expected: '500:1' },
+  { exitTime: null, expected: '500:1' },
+  { exitTime: 'unknown', expected: '500:1' },
+])('PID fallback with exit $exitTime resolves to $expected', ({ exitTime, expected }) => {
+  const h = handBuilt(
+    proc('500:1', 1, { startTime: DAEMON_START, exitTime }),
+    proc('300:1', 2, { startTime: IN_CAPTURE, originalPpid: 500, ppid: 1 }),
+  );
+  expect(h.processes.get('300:1')!.originalParent).toBe(expected);
+});
 
 test('PID reuse: a pre-capture daemon is not parented to a later process that reused its parent pid', () => {
   const h = handBuilt(

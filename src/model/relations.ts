@@ -1,5 +1,5 @@
 import type { CaptureModel, PersistenceItem, ProcId, Process, TokenKey } from './types';
-import { basename, latestImage, normPath } from './util';
+import { basename, latestImage, normPath, timeMs } from './util';
 
 export type ParentMode = 'original' | 'current' | 'responsible';
 
@@ -24,17 +24,21 @@ function tokenPidversion(token: TokenKey): number {
   return Number(token.split(':')[1]);
 }
 
-/** start_time in ms; NaN when absent or unparseable. */
-function startMs(p: Ref): number {
-  return p.startTime === null ? NaN : Date.parse(p.startTime);
+/** The fractional digits below a millisecond, for comparing eslogger times within one tick. */
+function subMillisecond(time: string | null): string {
+  return (time?.match(/:\d{2}\.\d{3}(\d+)/)?.[1] ?? '').replace(/0+$/, '');
 }
 
-/** False when cand started after child, so it cannot be child's parent (PID reuse). Unknown times pass;
- *  pid 1 always passes, since launchd's start_time can be later than its children's (v6 captures). */
+/** A PID candidate must have been alive at the child's start, where timestamps are known.
+ *  PID 1 is exempt because launchd can report a later start time in v6 captures. */
 function couldPrecede(cand: Process, child: Ref): boolean {
-  if (cand.pid === 1) return true;
-  const c = startMs(cand), k = startMs(child);
-  return Number.isNaN(c) || Number.isNaN(k) || c <= k;
+  const childStart = timeMs(child.startTime);
+  if (cand.pid === 1 || childStart === null) return true;
+  const start = timeMs(cand.startTime);
+  if (start !== null && start > childStart) return false;
+  const exit = timeMs(cand.exitTime);
+  return exit === null || exit > childStart ||
+    (exit === childStart && subMillisecond(cand.exitTime) >= subMillisecond(child.startTime));
 }
 
 /** Fills originalParent, currentParent and responsible on every process, creating ghosts
@@ -66,7 +70,7 @@ export function resolveRelations(m: CaptureModel): void {
     return best;
   };
 
-  /** The latest captured holder of pid seen by child's first event that did not start after child. */
+  /** The latest captured holder of the PID seen by the child's first event whose lifetime fits. */
   const pidHolder = (pid: number, child: Ref): Process | undefined =>
     latestAtOrBefore(byPid.get(pid)?.filter(p => couldPrecede(p, child)), child.firstSeq);
 
