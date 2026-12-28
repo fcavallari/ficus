@@ -3057,6 +3057,31 @@ test.each(['picker', 'drop'] as const)('manual re-add through the %s moves the n
   expect(await store.listVerdicts(sid)).toMatchObject(reviews);
 });
 
+test('dropping a grown short capture after reopening restores its saved review', async () => {
+  const name = 'synthetic-lab.jsonl';
+  const full = fs.readFileSync(fixture(name), 'utf8');
+  const short = full.split('\n').slice(0, 60).join('\n') + '\n';
+  const dropText = (text: string) => fireEvent.drop(screen.getByRole('heading', { level: 1, name: 'ctx' }), {
+    dataTransfer: { types: ['Files'], files: [new NodeFile([text], name)] },
+  });
+  runLoadMock.mockImplementation((file, progress, _signal, baseline) => loadCapture(file, progress, baseline));
+  const store = await openStore();
+  const sid = await openWith(store);
+  dropText(short);
+  await headerShows('60 events');
+  const fingerprint = ctx.active!;
+  const id = firstProc();
+  await act(async () => { await ctx.setVerdict(id, 'confirmed', 'review before re-add'); });
+  act(() => { ctx.closeSession(); });
+  await act(async () => { await ctx.openSession(sid); });
+
+  dropText(full);
+  await headerShows('111 events');
+  expect(ctx.active).toBe(fingerprint);
+  expect(ctx.verdicts.get(id)).toMatchObject({ status: 'confirmed', note: 'review before re-add' });
+  expect(await store.listCaptures(sid)).toMatchObject([{ fingerprint, events: 111 }]);
+});
+
 test('Reload flushes the open note and blocks exports while review keys are being committed', async () => {
   const name = 'synthetic-lab.jsonl';
   const full = fs.readFileSync(fixture(name), 'utf8');

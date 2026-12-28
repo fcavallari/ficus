@@ -62,19 +62,23 @@ export async function loadCapture(blob: Blob, onProgress?: ProgressFn, baseline?
     : await fingerprint(blob, model.stats.firstSeq, model.stats.firstTime, layout);
   // An exact copy can use a key retained by an earlier Reload even when its ordinary fingerprint has changed.
   const exact = candidates.filter(c => c.size === blob.size && matchesPrefix(c));
-  const previous = requested ?? (exact.length === 1 ? exact[0] : candidates.find(c => c.fingerprint === ordinary));
-  const matchesPrevious = previous && matchesPrefix(previous);
-  const identity = matchesPrevious ? previous.fingerprint : ordinary;
-  if (previous && hasContentHash(previous) && !matchesPrevious && ordinary === previous.fingerprint) {
+  let previous = requested ?? (exact.length === 1 ? exact[0] : candidates.find(c => c.fingerprint === ordinary));
+  if (!previous && exact.length === 0) {
+    // Short captures and reordered Mac Monitor events can change the ordinary fingerprint after growth.
+    const prefixes = candidates.filter(matchesPrefix);
+    if (prefixes.length === 1) previous = prefixes[0];
+  }
+  const verified = previous && matchesPrefix(previous) ? previous : undefined;
+  if (previous && hasContentHash(previous) && !verified && ordinary === previous.fingerprint) {
     throw new Error('Could not verify this capture. The file was shortened or its earlier contents changed.');
   }
   let reload: LoadedCapture['reload'];
-  if (matchesPrevious && previous) {
+  if (verified) {
     const launchItemKeys = new Map<string, string | null>();
     // Late Mac Monitor events can shift sorted positions. A repeated sequence can also move the old key to a new record.
     const keysCanShift = model.stats.seqGaps === undefined || model.persistence.some(item => item.id !== `btm:${item.seq}`);
-    if (previous.size < blob.size && keysCanShift && builder.persistenceRecordIds.size > 0) {
-      const prefix = blob.slice(0, previous.size);
+    if (verified.size < blob.size && keysCanShift && builder.persistenceRecordIds.size > 0) {
+      const prefix = blob.slice(0, verified.size);
       const prefixStream = await detectLayout(prefix) === 'objects' ? streamObjects : streamLines;
       const prefixBuilder = new ModelBuilder();
       await prefixStream(prefix, record => prefixBuilder.addLine(record));
@@ -87,7 +91,7 @@ export async function loadCapture(blob: Blob, onProgress?: ProgressFn, baseline?
     reload = { launchItemKeys };
   }
   return {
-    fingerprint: identity,
+    fingerprint: verified?.fingerprint ?? ordinary,
     fileName: (blob as File).name ?? '',
     size: blob.size,
     contentHash: hash.hex(),
