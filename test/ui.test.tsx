@@ -866,7 +866,7 @@ async function heldStore(): Promise<{ store: Store; real: Store; release(): void
       ? async (v: Verdict, signal?: AbortSignal, field?: VerdictEdit) => {
         if (n++ === 0) await gate;
         const committed = await t.setVerdict(v, signal, field);
-        writes.push(`${committed.status}:${committed.note}`);
+        writes.push(`${committed.verdict.status}:${committed.verdict.note}`);
         return committed;
       }
       : t[k as keyof Store]),
@@ -1584,6 +1584,40 @@ test('a note queued behind a failed verdict saves the note with the last committ
   expect(ctx.verdicts.get(id)).toMatchObject({ status: 'unreviewed', note: 'n' });
   await expect(ctx.prepareExport(sid)(async () => undefined)).rejects.toThrow(/unsaved edits/);
 }, 60_000);
+
+test('undo restores the last committed status when Suspicious fails and Benign saves', async () => {
+  const { store, real, release } = await scriptedStore(['fail', 'ok']);
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  await act(async () => {
+    const suspicious = ctx.toggleVerdict(id, 'confirmed');
+    const benign = ctx.toggleVerdict(id, 'benign');
+    release();
+    await Promise.all([suspicious, benign]);
+  });
+  expect(ctx.storeError).toMatch(/disk full/);
+  expect(await real.listVerdicts(sid)).toMatchObject([{ status: 'benign' }]);
+  await act(async () => { await ctx.undoLastVerdict(); });
+  expect(await real.listVerdicts(sid)).toMatchObject([{ status: 'unreviewed' }]);
+  expect(ctx.verdicts.get(id)?.status).toBe('unreviewed');
+});
+
+test('undo restores a verdict committed by another tab after this tab read the session', async () => {
+  const store = await openStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  const fingerprint = ctx.active!;
+  const otherTab = await openStore();
+  await otherTab.setVerdict(seedVerdict(sid, fingerprint, id, 'confirmed', 'From the other tab'));
+  expect(ctx.verdicts.has(id)).toBe(false);
+
+  await act(async () => { await ctx.toggleVerdict(id, 'benign'); });
+  expect(ctx.lastVerdict?.from).toBe('confirmed');
+  await act(async () => { await ctx.undoLastVerdict(); });
+  expect(await store.listVerdicts(sid)).toMatchObject([{ status: 'confirmed', note: 'From the other tab' }]);
+});
 
 test('write A succeeds then write B fails: the screen goes back to A, which is what the store holds', async () => {
   const { store, real, release } = await scriptedStore(['ok', 'fail']);

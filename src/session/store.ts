@@ -11,6 +11,7 @@ export interface VerdictSnapshot { name: string; path: string | null; args: stri
 /** `procKey` is the process's ProcId (its first token). */
 export interface Verdict { sessionId: string; fingerprint: string; procKey: string; status: Status;
   note: string; updated: string; snapshot: VerdictSnapshot }
+export interface VerdictWrite { verdict: Verdict; previousStatus: Status }
 export interface RoutineRec { sessionId: string; programKey: string; label: string; added: string }
 
 export class SessionRevisionChanged extends Error {
@@ -28,9 +29,9 @@ export interface Store {
   /** Updates a capture in an existing session, keeping its original `added` timestamp on reload. */
   upsertCapture(rec: CaptureRec): Promise<'added' | 'updated'>;
   listCaptures(sessionId: string): Promise<CaptureRec[]>;
-  setVerdict(v: Verdict, signal?: AbortSignal, field?: VerdictEdit): Promise<Verdict>;
-  /** Merges edited fields and advances the session revision in one transaction. Returns the committed rows. */
-  setVerdicts(verdicts: readonly Verdict[], signal?: AbortSignal, field?: VerdictEdit): Promise<Verdict[]>;
+  setVerdict(v: Verdict, signal?: AbortSignal, field?: VerdictEdit): Promise<VerdictWrite>;
+  /** Merges edited fields and advances the session revision atomically. Returns each committed row and its prior status. */
+  setVerdicts(verdicts: readonly Verdict[], signal?: AbortSignal, field?: VerdictEdit): Promise<VerdictWrite[]>;
   listVerdicts(sessionId: string, fingerprint?: string): Promise<Verdict[]>;
   /** Writes the mark and bumps its session's updated time in one transaction. */
   addRoutine(r: RoutineRec, signal?: AbortSignal): Promise<void>;
@@ -137,7 +138,7 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
     }
   };
 
-  const setVerdicts = async (verdicts: readonly Verdict[], signal?: AbortSignal, field: VerdictEdit = 'both'): Promise<Verdict[]> => {
+  const setVerdicts = async (verdicts: readonly Verdict[], signal?: AbortSignal, field: VerdictEdit = 'both'): Promise<VerdictWrite[]> => {
     const first = verdicts[0];
     if (!first) return [];
     if (verdicts.some(v => v.sessionId !== first.sessionId)) throw new Error('verdicts must belong to the same session');
@@ -154,15 +155,19 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
     try {
       const session = await sessions.get(first.sessionId);
       if (!session) throw new Error(`no such session: ${first.sessionId}`);
-      const committed = field === 'both' ? [...verdicts] : await Promise.all(verdicts.map(async verdict => {
+      const committed = await Promise.all(verdicts.map(async (verdict): Promise<VerdictWrite> => {
         const old = await rows.get([verdict.sessionId, verdict.fingerprint, verdict.procKey]);
+        const previousStatus = old?.status ?? 'unreviewed';
         return {
-          ...verdict,
-          status: field === 'status' ? verdict.status : old?.status ?? 'unreviewed',
-          note: field === 'note' ? verdict.note : old?.note ?? '',
-        } satisfies Verdict;
+          verdict: {
+            ...verdict,
+            status: field === 'note' ? previousStatus : verdict.status,
+            note: field === 'status' ? old?.note ?? '' : verdict.note,
+          },
+          previousStatus,
+        };
       }));
-      for (const verdict of committed) pending.push(rows.put(verdict));
+      for (const { verdict } of committed) pending.push(rows.put(verdict));
       pending.push(sessions.put({ ...session, updated: nextUpdated(session.updated) }));
       await Promise.all(pending);
       return committed;
