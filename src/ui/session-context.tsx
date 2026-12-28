@@ -214,7 +214,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
 
   // Synchronous mirrors: async actions must see the session that is open NOW, not the one they were created in.
   const sessionId = useRef<string | null>(null);
-  const openRequest = useRef<{ id: string; routineRevision: number } | null>(null);
+  const openRequest = useRef<{ id: string; routineRevision: number; verdictRevision: number } | null>(null);
   /** Bumped whenever the open session changes to invalidate its capture loads. */
   const gen = useRef(0);
   /** Aborted (and replaced) with each bump of `gen`: stops the workers still parsing for the session that was left. */
@@ -452,6 +452,8 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
           if (!live()) return;
           const stored = await withStoreDeadline(signal => store.reloadCapture(rec, previous, resolveKey, signal));
           state.reloadRevision = (state.reloadRevision ?? 0) + 1;
+          const opening = openRequest.current;
+          if (opening?.id === sid) opening.verdictRevision++;
           rememberHandle();
           for (const [key, verdict] of state.stored) if (verdict.fingerprint === cap.fingerprint) state.stored.delete(key);
           for (const verdict of stored) state.stored.set(storedVerdictKey(verdict), verdict);
@@ -542,7 +544,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
 
   const openSession = useCallback(async (id: string, acquire?: CaptureSource, navigation?: AbortSignal) => {
     if (sessionMutations.current.has(id) || navigation?.aborted) return;
-    const request = { id, routineRevision: 0 };
+    const request = { id, routineRevision: 0, verdictRevision: 0 };
     openRequest.current = request;
     const current = () => openRequest.current === request && !navigation?.aborted;
     const saving = pendingEdits.current.get(id);
@@ -551,12 +553,18 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     try {
       s = (await store.listSessions()).find(x => x.id === id);
       if (!s || !current()) return;
-      let routineRevision = request.routineRevision;
+      let { routineRevision, verdictRevision } = request;
       [recs, vs, rs] = await Promise.all([store.listCaptures(id), store.listVerdicts(id), store.listRoutine(id)]);
-      // A mark can commit after the routine read starts, even while this session is closed.
-      while (current() && routineRevision !== request.routineRevision) {
-        routineRevision = request.routineRevision;
-        rs = await store.listRoutine(id);
+      // Edits can commit after their snapshot was read, even while the session is closed.
+      while (current() && (routineRevision !== request.routineRevision || verdictRevision !== request.verdictRevision)) {
+        if (routineRevision !== request.routineRevision) {
+          routineRevision = request.routineRevision;
+          rs = await store.listRoutine(id);
+        }
+        if (verdictRevision !== request.verdictRevision) {
+          verdictRevision = request.verdictRevision;
+          vs = await store.listVerdicts(id);
+        }
       }
     } catch (e) { if (current()) report('Could not open the session', e); return; }
     if (!current()) return;
@@ -566,10 +574,16 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     cancelLoads();
     queue.current = Promise.resolve();   // …and the new session's loads must not wait for them
     sessionId.current = id;
-    // A save could finish while IndexedDB is returning its snapshot. Keep the live verdicts from that queue.
-    const state = pendingEdits.current.get(id) ?? saving ?? {
-      latest: vs, stored: new Map(vs.map(v => [storedVerdictKey(v), v])), tail: null,
-    };
+    const state = pendingEdits.current.get(id) ?? saving ?? { latest: [], stored: new Map<string, Verdict>(), tail: null };
+    const saved = new Map(vs.map(v => [storedVerdictKey(v), v]));
+    const visible = new Map(saved);
+    // Keep only the optimistic rows from this queue and use the fresh snapshot for rollback.
+    for (const v of state.latest) {
+      const key = storedVerdictKey(v);
+      if (v !== state.stored.get(key)) visible.set(key, v);
+    }
+    state.stored = saved;
+    state.latest = [...visible.values()];
     verdictState.current = state;
     setSession(s); setCapRecs(recs); setAllVerdicts(state.latest); setRoutine(rs); setCaptureFiles(new Map());
     if (handlesSupported()) {
@@ -713,7 +727,11 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
         ? [await store.setVerdict(batch[0]!, signal, field, capture)]
         : await store.setVerdicts(batch, signal, field, capture);
     }, error => {
-      if (!error) for (const { verdict } of written) state.stored.set(storedVerdictKey(verdict), verdict);
+      if (!error && written.length > 0) {
+        for (const { verdict } of written) state.stored.set(storedVerdictKey(verdict), verdict);
+        const opening = openRequest.current;
+        if (opening?.id === s.id) opening.verdictRevision++;
+      }
       state.latest = state.latest.flatMap(v => {
         const key = storedVerdictKey(v);
         if (edits.get(key) !== v) return [v];   // a newer queued edit answers for its own result
