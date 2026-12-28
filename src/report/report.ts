@@ -239,6 +239,7 @@ class CaptureRows {
   private readonly m: CaptureModel;
   private readonly children: Map<ProcId | null, ProcId[]>;
   private readonly items: Map<string, PersistenceItem>;
+  private readonly ownArgs = new Map<ProcId, string[]>();
   private kept: Set<string> | null = null;
   private secrets: SecretIndex | null = null;
   constructor(readonly cap: LoadedCapture, private readonly redact: boolean) {
@@ -282,8 +283,14 @@ class CaptureRows {
     this.secrets ??= new SecretIndex(this.m, this.kept);
     e = this.secrets.redactCut(e);
     // The process's own arguments wherever they occur, so one the evidence limit cut short is still removed.
-    const own = p ? secretArgs(p.images, this.kept).sort((a, b) => b.length - a.length) : [];
-    for (const a of own) e = e.split(a).join(REDACTED);
+    if (p) {
+      let own = this.ownArgs.get(p.id);
+      if (!own) {
+        own = secretArgs(p.images, this.kept).sort((a, b) => b.length - a.length);
+        this.ownArgs.set(p.id, own);
+      }
+      for (const a of own) if (e.includes(a)) e = e.split(a).join(REDACTED);
+    }
     return { ...out, evidence: this.secrets.redact(e) };
   }
 
