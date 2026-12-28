@@ -710,6 +710,34 @@ test('selectProc and showInTree', async () => {
   expect(ctx.view).toBe('tree');
 });
 
+test('reopening reads another tab’s verdict and note while a routine mark is pending', async () => {
+  const store = await openStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  await act(async () => { await ctx.setVerdict(id, 'benign', 'old note'); });
+  const [old] = await store.listVerdicts(sid, ctx.active!);
+  const image = img({ path: '/Applications/Foo.app/Contents/MacOS/Foo', signingId: 'com.foo', teamId: 'ABCDE12345' });
+
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const add = store.addRoutine;
+  vi.spyOn(store, 'addRoutine').mockImplementationOnce(async (...args) => { await gate; return add(...args); });
+  let marking!: Promise<boolean>;
+  act(() => { marking = ctx.addRoutine(image); });
+  const otherTab = await openStore();
+  await otherTab.setVerdict({ ...old!, status: 'confirmed', note: 'new note' });
+  act(() => { ctx.closeSession(); });
+
+  try {
+    await act(async () => { await ctx.openSession(sid); });
+    expect(ctx.allVerdicts).toMatchObject([{ procKey: id, status: 'confirmed', note: 'new note' }]);
+  } finally {
+    await act(async () => { release(); expect(await marking).toBe(true); });
+  }
+  expect(ctx.routineKeys.has(programKey(image))).toBe(true);
+});
+
 test('routine marks hide queue items; the count shows in the header', async () => {
   const store = await openStore();
   const s = await store.createSession('ctx');
@@ -1086,6 +1114,36 @@ test('a session cannot reopen while deletion waits for its verdict writes', asyn
   });
   expect(await real.listSessions()).toEqual([]);
   expect(await real.listVerdicts(sid)).toEqual([]);
+});
+
+test('reopening rereads verdicts when a pending note commits after the snapshot', async () => {
+  const { store, real, release } = await heldStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  const fp = ctx.active!;
+  let snapshotTaken!: () => void;
+  const ready = new Promise<void>(resolve => { snapshotTaken = resolve; });
+  let releaseRead!: () => void;
+  const readGate = new Promise<void>(resolve => { releaseRead = resolve; });
+  vi.spyOn(real, 'listVerdicts').mockImplementationOnce(async sessionId => {
+    const snapshot = await real.readSession(sessionId);
+    snapshotTaken();
+    await readGate;
+    return snapshot?.verdicts ?? [];
+  });
+
+  let write!: Promise<boolean>;
+  let reopen!: Promise<void>;
+  act(() => {
+    write = ctx.setNote(id, 'committed while reopening', fp, sid);
+    ctx.closeSession();
+    reopen = ctx.openSession(sid);
+  });
+  await ready;
+  await act(async () => { release(); expect(await write).toBe(true); });
+  await act(async () => { releaseRead(); await reopen; });
+  expect(ctx.allVerdicts).toMatchObject([{ procKey: id, note: 'committed while reopening' }]);
 });
 
 test('pressing a verdict twice while its first write is held toggles back, whatever is rendered', async () => {
