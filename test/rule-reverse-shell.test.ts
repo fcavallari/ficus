@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { analyze, type Finding } from '../src/rules/engine';
 import type { CaptureModel, Image, Process } from '../src/model/types';
 import { apple, capture, img, proc } from './synth';
@@ -48,6 +48,19 @@ describe('reverse-shell: socket on stdin', () => {
   test('sh re-exec to bash with socket stdin gives one finding', () => {
     const f = hits(alone(child('/bin/sh', ['sh', '-i'], SOCKET), child('/bin/bash', ['sh', '-i'], { ...SOCKET, seq: 3 })));
     expect(f).toHaveLength(1);
+  });
+
+  test('skips exec history for a nonmatching image and still flags the socket shell chain once', () => {
+    const m = alone(
+      child('/usr/bin/true', ['true']),
+      child('/bin/ps', ['ps'], { seq: 3 }),
+      child('/bin/sh', ['sh', '-i'], { ...SOCKET, seq: 4 }),
+      child('/bin/bash', ['sh', '-i'], { ...SOCKET, seq: 5 }),
+    );
+    const history = vi.spyOn(m.processes.get('200:1')!.images, 'slice');
+
+    expect(hits(m)).toMatchObject([{ procId: '200:1', imgIndex: 2, severity: 'high' }]);
+    expect(history).not.toHaveBeenCalledWith(0, 1);
   });
 
   test('git, docker-tools, ps under node with socket stdin: nothing', () => {

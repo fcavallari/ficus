@@ -1084,12 +1084,13 @@ export const RULES: Rule[] = [
     mitre: ['T1059.004', 'T1059.006', 'T1059', 'T1095'], scope: 'image',
     match: ({ m, p, img, imgIndex }) => {
       const lang = socketLang(img);
+      const found = reverseShellCommand(img);
       // Once per process: macOS /bin/sh re-execs /bin/bash with the same arguments and the same stdin.
       const socket = lang !== null && !p.images.slice(0, imgIndex).some(i => !i.inherited && socketLang(i) !== null);
-      const before = p.images.slice(0, imgIndex).filter(i => !i.inherited);
       // The same command line once per process too: /bin/sh re-execs /bin/bash with the arguments it was given.
-      const found = reverseShellCommand(img);
-      const cmd = found !== null && before.some(i => i.args !== null && img.args !== null && i.args.join('\0') === img.args.join('\0')) ? null : found;
+      const repeatedCommand = found !== null && p.images.slice(0, imgIndex).some(i =>
+        !i.inherited && i.args !== null && img.args !== null && i.args.join('\0') === img.args.join('\0'));
+      const cmd = repeatedCommand ? null : found;
       if (!socket && cmd === null) return null;
       const viaSsh = socket && cmd === null && sshAncestor(m, p);
       const evidence = [
