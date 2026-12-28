@@ -2027,6 +2027,31 @@ test('show in tree focuses osascript under zsh', async () => {
   expect(screen.getByRole('region', { name: 'Selected process' })).toHaveTextContent('osascript');
 }, 60_000);
 
+test('Tree disclosure toggles another branch without changing the selected process', async () => {
+  const node = (id: string, originalParent: string | null = null) => proc(id, [synthImg({ token: id, path: `/bin/branch-${id}` })], { originalParent });
+  const model = capture([node('100:1'), node('101:1', '100:1'), node('200:1'), node('201:1', '200:1')]);
+  runLoadMock.mockResolvedValue({ fingerprint: 'tree-branches', fileName: 'tree.jsonl', size: 1, model, analysis: analyze(model) });
+  await openWith(await openStore());
+  await drop('synthetic-lab.jsonl');
+  await user.click(screen.getByRole('tab', { name: 'Tree' }));
+  await user.type(screen.getByRole('textbox', { name: /search/i }), 'branch');
+  await user.click(itemWith(/pid 101\b/)!);
+  const branch = itemWith(/pid 200\b/)!;
+  const twisty = branch.querySelector('.twisty')!;
+  expect(branch).toHaveAttribute('aria-expanded', 'true');
+
+  await user.click(twisty);
+  expect(branch).toHaveAttribute('aria-expanded', 'false');
+  expect(itemWith(/pid 201\b/)).toBeUndefined();
+  expect(screen.getByRole('treeitem', { selected: true })).toHaveTextContent('pid 101');
+
+  await user.click(twisty);
+  expect(branch).toHaveAttribute('aria-expanded', 'true');
+  expect(screen.getByRole('treeitem', { selected: true })).toHaveTextContent('pid 101');
+  await user.click(branch);
+  expect(branch).toHaveAttribute('aria-selected', 'true');
+});
+
 test('mode switch moves sleep 90 under launchd', async () => {
   await treeSession();
   const sleep = await screen.findByText(/sleep 90/);

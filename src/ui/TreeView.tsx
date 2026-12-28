@@ -38,7 +38,7 @@ function Guides({ depth }: { depth: number }) {
 }
 
 function Twisty({ show, open, onClick }: { show: boolean; open: boolean; onClick?(): void }) {
-  return <span className="twisty" aria-hidden="true" onClick={onClick}>{show ? (open ? '▾' : '▸') : ''}</span>;
+  return <span className="twisty" aria-hidden="true" onClick={onClick && (e => { e.stopPropagation(); onClick(); })}>{show ? (open ? '▾' : '▸') : ''}</span>;
 }
 
 function NodeItem({ row, cap, flag, routine, status, selected, onSelect, style, onToggle, lineage }: RowProps & {
