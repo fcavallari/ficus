@@ -162,9 +162,13 @@ export function buildLanes(cap: LoadedCapture, o: LaneOptions): Lanes {
   });
 
   const moments: Moment[] = [];
+  const shown = new Set(lanes.filter(lane => !lane.ghost).map(lane => lane.id));
   built.forEach(({ events }, lane) => {
     for (const e of events) {
       if (!STORY.has(e.kind) && e.findings.length === 0) continue;
+      // Keep the marker on every associated lane. Replay the record on its app, caller or emitter, in that order.
+      const item = e.launchItem;
+      if (item && e.proc !== [item.app, item.instigator, item.emitter].find(id => id !== null && shown.has(id))) continue;
       const t = timeMs(e.time);
       if (t !== null) moments.push({ ms: t, seq: e.seq, lane, e });
     }

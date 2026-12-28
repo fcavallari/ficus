@@ -28,7 +28,7 @@ import { analyze } from '../src/rules/engine';
 import { procByPid, queued } from './helpers';
 import { apple, capture, img as synthImg, persistenceItem, proc } from './synth';
 import { StoreErrorBanner } from '../src/ui/StoreErrorBanner';
-import { openStore, type CaptureRec, type Status, type Store, type Verdict, type VerdictEdit } from '../src/session/store';
+import { CaptureRevisionChanged, openStore, type CaptureRec, type CaptureRevision, type Status, type Store, type Verdict, type VerdictEdit } from '../src/session/store';
 import { fixture, type FixtureName } from './fixtures';
 import { exportSession, saveFileName } from '../src/session/export';
 import type { DirHandle } from '../src/session/folder';
@@ -655,6 +655,52 @@ test('addRoutine refuses an image without identity and asks before a risky one',
   expect(await store.listRoutine(sessionId)).toHaveLength(1);
 });
 
+test.each(['addition', 'removal'] as const)('reopening a session keeps a routine mark %s committed during the read', async change => {
+  const store = await openStore();
+  const sid = await openWith(store);
+  const image = img({ path: '/Applications/Foo.app/Contents/MacOS/Foo', signingId: 'com.foo', teamId: 'ABCDE12345' });
+  const key = programKey(image);
+  const unrelated = { sessionId: sid, programKey: 'com.bar|-|/Applications/Bar.app', label: 'Bar', added: 't' };
+  await store.addRoutine(unrelated);
+  if (change === 'removal') await act(async () => { await ctx.addRoutine(image); });
+
+  let releaseWrite!: () => void;
+  const writeGate = new Promise<void>(resolve => { releaseWrite = resolve; });
+  if (change === 'addition') {
+    const add = store.addRoutine;
+    vi.spyOn(store, 'addRoutine').mockImplementationOnce(async (...args) => { await writeGate; return add(...args); });
+  } else {
+    const remove = store.removeRoutine;
+    vi.spyOn(store, 'removeRoutine').mockImplementationOnce(async (...args) => { await writeGate; return remove(...args); });
+  }
+  let readStarted!: () => void;
+  let releaseRead!: () => void;
+  const snapshotTaken = new Promise<void>(resolve => { readStarted = resolve; });
+  const readGate = new Promise<void>(resolve => { releaseRead = resolve; });
+  const list = store.listRoutine;
+  vi.spyOn(store, 'listRoutine').mockImplementationOnce(async id => {
+    const snapshot = await list(id);
+    readStarted();
+    await readGate;
+    return snapshot;
+  });
+
+  let write!: Promise<boolean | void>;
+  let reopen!: Promise<void>;
+  act(() => {
+    write = change === 'addition' ? ctx.addRoutine(image) : ctx.removeRoutine(key);
+    ctx.closeSession();
+    reopen = ctx.openSession(sid);
+  });
+  await snapshotTaken;
+  await act(async () => { releaseWrite(); await write; });
+  await act(async () => { releaseRead(); await reopen; });
+
+  const keys = new Set(change === 'addition' ? [unrelated.programKey, key] : [unrelated.programKey]);
+  expect(new Set((await store.listRoutine(sid)).map(mark => mark.programKey))).toEqual(keys);
+  expect(ctx.routineKeys).toEqual(keys);
+});
+
 test('selectProc and showInTree', async () => {
   await withSession();
   act(() => { ctx.selectProc('1:1'); });
@@ -863,10 +909,10 @@ async function heldStore(): Promise<{ store: Store; real: Store; release(): void
   let n = 0;
   const store = new Proxy(real, {
     get: (t, k: string) => (k === 'setVerdict'
-      ? async (v: Verdict, signal?: AbortSignal, field?: VerdictEdit) => {
+      ? async (v: Verdict, signal?: AbortSignal, field?: VerdictEdit, capture?: CaptureRevision) => {
         if (n++ === 0) await gate;
-        const committed = await t.setVerdict(v, signal, field);
-        writes.push(`${committed.status}:${committed.note}`);
+        const committed = await t.setVerdict(v, signal, field, capture);
+        writes.push(`${committed.verdict.status}:${committed.verdict.note}`);
         return committed;
       }
       : t[k as keyof Store]),
@@ -1267,7 +1313,7 @@ test('c then n then typing under the unreviewed filter puts the note on the proc
   await user.keyboard('seen in the capture');
   await user.tab();
   expect(setNote).toHaveBeenCalledTimes(1);
-  expect(setNote).toHaveBeenCalledWith(id, 'seen in the capture', cap.fingerprint);
+  expect(setNote).toHaveBeenCalledWith(id, 'seen in the capture', cap.fingerprint, { size: cap.size, contentHash: cap.contentHash });
 }, 60_000);
 
 test('a selected persistence-only row is still selected after Triage, Tree, Triage', async () => {
@@ -1377,13 +1423,13 @@ async function scriptedStore(script: ('ok' | 'fail' | 'hang')[]): Promise<{ stor
   let n = 0;
   const store = new Proxy(real, {
     get: (t, k: string) => (k === 'setVerdict'
-      ? async (v: Verdict, signal?: AbortSignal, field?: VerdictEdit) => {
+      ? async (v: Verdict, signal?: AbortSignal, field?: VerdictEdit, capture?: CaptureRevision) => {
         const i = n++;
         if (i === 0) await gate;
         const what = script[i] ?? 'ok';
         if (what === 'hang') return new Promise<void>(() => undefined);
         if (what === 'fail') throw new Error(`disk full ${i}`);
-        return t.setVerdict(v, signal, field);
+        return t.setVerdict(v, signal, field, capture);
       }
       : t[k as keyof Store]),
   });
@@ -1584,6 +1630,40 @@ test('a note queued behind a failed verdict saves the note with the last committ
   expect(ctx.verdicts.get(id)).toMatchObject({ status: 'unreviewed', note: 'n' });
   await expect(ctx.prepareExport(sid)(async () => undefined)).rejects.toThrow(/unsaved edits/);
 }, 60_000);
+
+test('undo restores the last committed status when Suspicious fails and Benign saves', async () => {
+  const { store, real, release } = await scriptedStore(['fail', 'ok']);
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  await act(async () => {
+    const suspicious = ctx.toggleVerdict(id, 'confirmed');
+    const benign = ctx.toggleVerdict(id, 'benign');
+    release();
+    await Promise.all([suspicious, benign]);
+  });
+  expect(ctx.storeError).toMatch(/disk full/);
+  expect(await real.listVerdicts(sid)).toMatchObject([{ status: 'benign' }]);
+  await act(async () => { await ctx.undoLastVerdict(); });
+  expect(await real.listVerdicts(sid)).toMatchObject([{ status: 'unreviewed' }]);
+  expect(ctx.verdicts.get(id)?.status).toBe('unreviewed');
+});
+
+test('undo restores a verdict committed by another tab after this tab read the session', async () => {
+  const store = await openStore();
+  const sid = await openWith(store);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  const fingerprint = ctx.active!;
+  const otherTab = await openStore();
+  await otherTab.setVerdict(seedVerdict(sid, fingerprint, id, 'confirmed', 'From the other tab'));
+  expect(ctx.verdicts.has(id)).toBe(false);
+
+  await act(async () => { await ctx.toggleVerdict(id, 'benign'); });
+  expect(ctx.lastVerdict?.from).toBe('confirmed');
+  await act(async () => { await ctx.undoLastVerdict(); });
+  expect(await store.listVerdicts(sid)).toMatchObject([{ status: 'confirmed', note: 'From the other tab' }]);
+});
 
 test('write A succeeds then write B fails: the screen goes back to A, which is what the store holds', async () => {
   const { store, real, release } = await scriptedStore(['ok', 'fail']);
@@ -1844,7 +1924,8 @@ test('Treat as routine asks first when high or persistence rows of that program 
 }, 60_000);
 
 test('note is saved on blur, only when it changed', async () => {
-  const { setNote } = renderTriage(await loadLab());
+  const cap = await loadLab();
+  const { setNote } = renderTriage(cap);
   await user.click(screen.getByText(/display dialog/));
   const note = screen.getByLabelText(/note/i);
   await user.click(note);
@@ -1852,7 +1933,7 @@ test('note is saved on blur, only when it changed', async () => {
   expect(setNote).not.toHaveBeenCalled();
   await user.type(note, 'phishing prompt');
   await user.tab();
-  expect(setNote).toHaveBeenCalledWith(await osascriptId(), 'phishing prompt', (await loadLab()).fingerprint);
+  expect(setNote).toHaveBeenCalledWith(await osascriptId(), 'phishing prompt', cap.fingerprint, { size: cap.size, contentHash: cap.contentHash });
 }, 60_000);
 
 test('pressing the verdict a process already has takes it back to unreviewed (button and key)', async () => {
@@ -2648,6 +2729,158 @@ test.each([
   }
 });
 
+test.each(['with', 'without'] as const)('a late Reload cannot overwrite a newer capture saved from another tab (%s a prior content hash)', async hash => {
+  const name = 'synthetic-lab.jsonl';
+  const lines = Array.from({ length: 202 }, (_, i) => JSON.stringify({
+    global_seq_num: i, process: { audit_token: { pid: 800, pidversion: 1 } }, event: { write: { target: { path: '/tmp/output' } } },
+  }) + '\n');
+  const file = (count: number) => new NodeFile(lines.slice(0, count), name) as unknown as File;
+  const original = await loadCapture(file(200));
+  const olderFile = file(201);
+  const newerFile = file(202);
+  const handle = fileHandle(name);
+  handle.getFile.mockResolvedValueOnce(olderFile).mockResolvedValue(newerFile);
+  handleBrowser([handle]);
+
+  const olderStore = await openStore();
+  const newerStore = await openStore();
+  const { id } = await olderStore.createSession('shared capture');
+  const { fingerprint } = original;
+  await olderStore.upsertCapture({ sessionId: id, fingerprint, fileName: name, size: original.size,
+    events: 200, processes: 1, flagged: 0, added: 't', ...(hash === 'with' ? { contentHash: original.contentHash } : {}) });
+  captureFileMemory.set(`${id}|${fingerprint}`, handle);
+
+  let older!: SessionCtx;
+  let newer!: SessionCtx;
+  function OlderTab() { older = useSession(); return null; }
+  function NewerTab() { newer = useSession(); return null; }
+  render(<><SessionProvider store={olderStore}><OlderTab /></SessionProvider>
+    <SessionProvider store={newerStore}><NewerTab /></SessionProvider></>);
+  await act(async () => { await Promise.all([older.openSession(id), newer.openSession(id)]); });
+  await waitFor(() => { expect(older.captureFiles.has(fingerprint) && newer.captureFiles.has(fingerprint)).toBe(true); });
+
+  let olderParsed!: () => void;
+  let releaseOlder!: () => void;
+  const parsed = new Promise<void>(resolve => { olderParsed = resolve; });
+  const gate = new Promise<void>(resolve => { releaseOlder = resolve; });
+  runLoadMock.mockImplementation(async (input, progress, _signal, previous) => {
+    const result = await loadCapture(input, progress, previous);
+    if (input === olderFile) { olderParsed(); await gate; }
+    return result;
+  });
+
+  let late!: Promise<void>;
+  act(() => { late = older.reloadCaptures([fingerprint]); });
+  try {
+    await parsed;
+    await act(async () => { await newer.reloadCaptures([fingerprint]); });
+    expect(newer.capture?.model.stats.events).toBe(202);
+  } finally {
+    await act(async () => { releaseOlder(); await late; });
+  }
+  expect(await olderStore.listCaptures(id)).toMatchObject([{ fingerprint, size: newerFile.size, events: 202,
+    contentHash: newer.capture?.contentHash }]);
+  expect(older.capture).toBeNull();
+  expect(older.loadError).toMatch(/capture changed while it was loading/i);
+});
+
+test.each(['process', 'launch item'] as const)('Reload keeps the saved review on a %s whose key changed', async kind => {
+  const process = (pid: number, pidversion: number, path: string) => ({
+    audit_token: { pid, pidversion }, executable: { path },
+  });
+  const beforeExec = process(800, 1, '/bin/zsh');
+  const afterExec = process(800, 2, '/usr/bin/osascript');
+  const backgroundTasks = process(900, 1, '/usr/libexec/backgroundtaskmanagementd');
+  const launchItem = (name: string) => ({ btm_launch_item_add: {
+    item: { item_type: 3, item_url: `file:///Users/user/Library/LaunchAgents/${name}.plist` }, executable_path: '/bin/sh',
+  } });
+  const record = (machTime: number, emitter: object, event: object) => JSON.stringify({
+    telemetry_version: '1', mach_time: machTime, process: emitter, event,
+  }) + '\n';
+  const [initial, appended, oldKey, newKey] = kind === 'process'
+    ? [record(200, afterExec, { write: { target: { path: '/tmp/output' } } }),
+       record(100, beforeExec, { exec: { target: afterExec } }), '800:2', '800:1']
+    : [record(200, backgroundTasks, launchItem('reviewed')),
+       record(100, backgroundTasks, launchItem('new')), 'i:btm:0', 'i:btm:1'];
+  const name = 'synthetic-lab.jsonl';
+  const handle = fileHandle(name);
+  const file = (contents: string) => new NodeFile([contents], name) as unknown as File;
+  handle.getFile.mockResolvedValueOnce(file(initial)).mockResolvedValue(file(initial + appended));
+  handleBrowser([handle]);
+  runLoadMock.mockImplementation((input, progress, _signal, previous) => loadCapture(input, progress, previous));
+
+  const store = await openStore();
+  const sid = await openWith(store);
+  await user.click(screen.getByRole('button', { name: 'Choose capture files' }));
+  await headerShows('1 events');
+  const fingerprint = ctx.active!;
+  const oldLoaded = ctx.captures;
+  await act(async () => { await ctx.setVerdict(oldKey, 'confirmed', 'Reviewed before Reload'); });
+  const [oldVerdict] = await store.listVerdicts(sid);
+  const [oldCapture] = await store.listCaptures(sid);
+  expect(oldVerdict).toMatchObject({ procKey: oldKey, status: 'confirmed', note: 'Reviewed before Reload' });
+  await act(async () => { ctx.closeSession(); });
+  await act(async () => { await ctx.openSession(sid); });
+  expect(ctx.capture).toBeNull();
+
+  await user.click(await screen.findByRole('button', { name: 'Reload all captures' }));
+  await headerShows('2 events');
+  expect(ctx.active).toBe(fingerprint);
+  if (kind === 'process') expect(ctx.capture?.model.tokenIndex.get(oldKey)).toBe(newKey);
+  else expect(ctx.capture?.model.persistence.find(item => `i:${item.id}` === newKey)?.plistPath).toMatch(/reviewed\.plist$/);
+  expect(await store.listVerdicts(sid)).toMatchObject([{ procKey: newKey, status: 'confirmed', note: 'Reviewed before Reload' }]);
+  expect(ctx.verdicts.get(newKey)).toMatchObject({ status: 'confirmed', note: 'Reviewed before Reload' });
+  expect(ctx.verdicts.has(oldKey)).toBe(false);
+
+  if (kind === 'launch item') {
+    const staleTab = await openStore();
+    await expect(staleTab.setVerdict({ ...oldVerdict!, note: 'From the old capture' }, undefined, 'note', oldCapture))
+      .rejects.toBeInstanceOf(CaptureRevisionChanged);
+    await expect(exportSession(staleTab, sid, { includeEnv: false }, oldLoaded)).rejects.toThrow(/Reload it before exporting/);
+    expect(await store.listVerdicts(sid)).toMatchObject([{ procKey: newKey, note: 'Reviewed before Reload' }]);
+    await act(async () => { await ctx.reloadCaptures([fingerprint]); });
+    expect(ctx.verdicts.get(newKey)?.note).toBe('Reviewed before Reload');
+    expect(ctx.verdicts.has(oldKey)).toBe(false);
+  }
+});
+
+test('Reload flushes the open note and blocks exports while review keys are being committed', async () => {
+  const name = 'synthetic-lab.jsonl';
+  const full = fs.readFileSync(fixture(name), 'utf8');
+  const file = (contents: string) => new NodeFile([contents], name) as unknown as File;
+  const handle = fileHandle(name);
+  handle.getFile.mockResolvedValueOnce(file(full.split('\n').slice(0, 60).join('\n') + '\n')).mockResolvedValue(file(full));
+  handleBrowser([handle]);
+  runLoadMock.mockImplementation((input, progress, _signal, previous) => loadCapture(input, progress, previous));
+
+  const store = await openStore();
+  const reload = store.reloadCapture;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  vi.spyOn(store, 'reloadCapture').mockImplementation(async (...args) => { await gate; return reload(...args); });
+  const sid = await openWith(store);
+  await user.click(screen.getByRole('button', { name: 'Choose capture files' }));
+  await headerShows('60 events');
+  await user.click(await firstQueueRow());
+  const note = screen.getByRole('textbox', { name: 'Note' });
+  fireEvent.change(note, { target: { value: 'Draft before Reload' } });
+
+  let loading!: Promise<void>;
+  act(() => { loading = ctx.reloadCaptures([ctx.active!]); });
+  try {
+    await waitFor(() => { expect(store.reloadCapture).toHaveBeenCalled(); });
+    expect(note).toHaveAttribute('readonly');
+    expect(screen.getByRole('button', { name: /Mark suspicious/ })).toBeDisabled();
+    expect(await store.listVerdicts(sid)).toMatchObject([{ note: 'Draft before Reload' }]);
+    await expect(ctx.prepareExport(sid)(async () => undefined)).rejects.toThrow(/after Reload/);
+  } finally {
+    await act(async () => { release(); await loading; });
+  }
+  await headerShows('111 events');
+  expect(await store.listVerdicts(sid)).toMatchObject([{ note: 'Draft before Reload' }]);
+  await expect(ctx.prepareExport(sid)(async () => undefined)).resolves.toBeUndefined();
+});
+
 test('one capture that is not loaded can be reloaded on its own, from the drop zone or the capture list', async () => {
   const [first, second] = await reopenedWithTwoCaptures();
   expect(await screen.findByText('Reload this session’s captures, or drop a capture file')).toBeInTheDocument();
@@ -3049,6 +3282,40 @@ test('the Timeline activity strip describes the shown lanes in both flagged and 
   expectStripLabel();
   await user.selectOptions(show, 'all');
   expectStripLabel();
+});
+
+test('Timeline full range follows a growing capture and keeps an intentional zoom across Reload', async () => {
+  const name = 'synthetic-lab.jsonl';
+  const lines = [0, 10, 20, 40].map((second, i) => JSON.stringify({
+    global_seq_num: i, time: `2026-11-12T00:00:${String(second).padStart(2, '0')}Z`,
+    process: { audit_token: { pid: 800, pidversion: 1 } }, event: { write: { target: { path: `/tmp/event-${second}` } } },
+  }) + '\n');
+  const file = (count: number) => new NodeFile(lines.slice(0, count), name) as unknown as File;
+  const handle = fileHandle(name);
+  handle.getFile.mockResolvedValueOnce(file(2)).mockResolvedValueOnce(file(3)).mockResolvedValue(file(4));
+  handleBrowser([handle]);
+  runLoadMock.mockImplementation((input, progress, _signal, previous) => loadCapture(input, progress, previous));
+
+  await openWith(await openStore());
+  await user.click(screen.getByRole('button', { name: 'Choose capture files' }));
+  await headerShows('2 events');
+  const fingerprint = ctx.active!;
+  await user.click(screen.getByRole('tab', { name: 'Timeline' }));
+  expect(screen.getByText(/Full time range, 10 s/)).toBeInTheDocument();
+
+  await act(async () => { await ctx.reloadCaptures([fingerprint]); });
+  expect(ctx.active).toBe(fingerprint);
+  expect(screen.getByText(/Full time range, 20 s/)).toBeInTheDocument();
+  expect(screen.getByText('write /tmp/event-20')).toBeInTheDocument();
+
+  await user.click(screen.getByRole('button', { name: 'Zoom in' }));
+  const zoomed = screen.getByText(/00:00:05 to 00:00:15/).textContent;
+  await act(async () => { await ctx.reloadCaptures([fingerprint]); });
+  expect(screen.getByText(/00:00:05 to 00:00:15/)).toHaveTextContent(zoomed!);
+  expect(screen.queryByText('write /tmp/event-40')).not.toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Full range' }));
+  expect(screen.getByText(/Full time range, 40 s/)).toBeInTheDocument();
+  expect(screen.getByText('write /tmp/event-40')).toBeInTheDocument();
 });
 
 test('the Timeline tab lays out the flagged lineage as lanes, replays moments and opens a lane in the detail pane', async () => {

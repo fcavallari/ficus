@@ -12,7 +12,8 @@ import { forgetCaptureFiles, handlesSupported, rememberCaptureFile, rememberedCa
 import { folderSupported, pickFolder, rememberedFolder, rememberFolder, type DirHandle } from '../session/folder';
 import { evictLru, MAX_LOADED_BYTES, touch } from '../session/lru';
 import { applyRoutine, isRiskyRoutine, NO_IDENTITY, programKey, routineImpact, type RoutineResult } from '../session/routine';
-import type { CaptureRec, RoutineRec, Session, Status, Store, Verdict, VerdictEdit } from '../session/store';
+import { CaptureRevisionChanged } from '../session/store';
+import type { CaptureRec, CaptureRevision, RoutineRec, Session, Status, Store, Verdict, VerdictEdit, VerdictWrite } from '../session/store';
 import { fetchDevFixture } from './dev';
 import { DEFAULT_FILTERS, groupVerdictStatus, toggleStatus, type GroupVerdictStatus, type TriageFilters } from './triage-model';
 
@@ -20,7 +21,7 @@ export type View = 'triage' | 'tree' | 'timeline' | 'confirmed';
 export interface Progress { fileName: string; bytes: number; total: number }
 type CaptureSource = () => Promise<Sourced[]>;
 type CaptureLoad = Sourced & { reloadFingerprint?: string };
-/** The last verdict pressed (button or key), so it can be taken back: on which capture, from what, to what. */
+/** The last saved verdict toggle and the statuses Undo will restore. */
 export interface LastVerdict {
   procKey: string; fingerprint: string; from: GroupVerdictStatus; to: Status; name: string;
   /** Every process the verdict was written to, with the status each had before; more than one for a grouped row. */
@@ -103,6 +104,7 @@ export interface SessionCtx {
    * from a click: the browser may ask for access. Files that cannot be read are listed in `loadError`.
    */
   reloadCaptures(fingerprints?: string[]): Promise<void>;
+  captureEditLocked: boolean;
   setActive(fingerprint: string): void;
   setView(v: View): void;
   /**
@@ -117,7 +119,7 @@ export interface SessionCtx {
    */
   toggleVerdict(procId: ProcId, pressed: 'confirmed' | 'benign', fingerprint?: string): Promise<void>;
   /** Saves only the note. Resolves true once the note is stored. */
-  setNote(procId: ProcId, note: string, fingerprint: string): Promise<boolean>;
+  setNote(procId: ProcId, note: string, fingerprint: string, revision?: CaptureRevision): Promise<boolean>;
   /** The last saved text for a note with a failed edit. */
   savedNoteAfterFailure(procId: ProcId, fingerprint: string): string | undefined;
   /** Resolves false when refused (no program identity) or declined at the risky-program prompt. */
@@ -178,6 +180,8 @@ interface SessionVerdicts {
   /** Last saved verdict per capture and process, used for rollback. */
   stored: Map<string, Verdict>;
   tail: Promise<void> | null;
+  reloading?: string;
+  reloadRevision?: number;
 }
 
 /** `maxLoadedBytes` is a test seam: the budget for parsed captures kept in memory (default 300 MB of input files). */
@@ -199,6 +203,8 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   const [focus, setFocus] = useState<{ id: ProcId; n: number } | null>(null);
   const [triageOrigin, setTriageOrigin] = useState<string | null>(null);
   const [lastVerdict, setLastVerdict] = useState<LastVerdict | null>(null);
+  const verdictAction = useRef(0);
+  const [reloadCommit, setReloadCommit] = useState<{ state: SessionVerdicts; fingerprint: string } | null>(null);
   const [triageFilters, setTriageFilters] = useState<TriageFilters>(DEFAULT_FILTERS);
   const [progress, setProgress] = useState<Progress | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -208,7 +214,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
 
   // Synchronous mirrors: async actions must see the session that is open NOW, not the one they were created in.
   const sessionId = useRef<string | null>(null);
-  const openRequest = useRef<{ id: string } | null>(null);
+  const openRequest = useRef<{ id: string; routineRevision: number } | null>(null);
   /** Bumped whenever the open session changes to invalidate its capture loads. */
   const gen = useRef(0);
   /** Aborted (and replaced) with each bump of `gen`: stops the workers still parsing for the session that was left. */
@@ -264,12 +270,14 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
 
   const prepareExport = useCallback((id: string) => {
     const generation = gen.current;
+    const reloadRevision = verdictState.current?.reloadRevision;
     if (sessionId.current === id) noteFlush.current?.();
     return async <T,>(read: () => Promise<T>) => {
       const current = () => sessionId.current === id && gen.current === generation && !sessionMutations.current.has(id);
       const state = verdictState.current;
       const canceled = () => new Error('Export canceled because the session changed.');
       if (!state || !current()) throw canceled();
+      if (state.reloading || state.reloadRevision !== reloadRevision) throw new Error('The capture is being updated. Save or report again after Reload.');
       return enqueue(id, state, async () => {
         if (!current()) throw canceled();
         const failure = failedEdits.current.get(id)?.values().next().value;
@@ -397,6 +405,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     const previous = reloadFingerprint === undefined ? undefined
       : (await store.listCaptures(sid)).find(rec => rec.fingerprint === reloadFingerprint);
     if (!live()) return;
+    if (reloadFingerprint !== undefined && !previous) throw new Error('This capture is no longer in the session.');
     let cap = await runLoad(file, (bytes, total) => { if (live()) setProgress({ fileName: file.name, bytes, total }); }, signal, previous);
     if (!live()) return;   // the user left the session while it was loading: drop the result
     if (reloadFingerprint === undefined && cap.contentHash !== undefined) {
@@ -413,23 +422,80 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       events: cap.model.stats.events, processes: cap.model.processes.size, flagged: cap.analysis.queue.length, added: now(),
       ...(cap.contentHash === undefined ? {} : { contentHash: cap.contentHash }),
     };
-    // Same fingerprint as a stored capture: the store updates size and counts and keeps the verdicts' key.
-    await store.upsertCapture(rec);
-    if (handle) {
+    const showCapture = () => {
+      setCaptures(m => touch(m, cap.fingerprint, cap));
+      setActiveFp(cap.fingerprint);
+      setSelected(null);
+      setSelectedItem(null);
+      setFocus(null);
+      setTriageOrigin(null);
+    };
+    const rememberHandle = () => {
+      if (!handle) return;
       rememberCaptureFile(sid, cap.fingerprint, handle).catch(() => { /* it can still be reloaded until the tab closes */ });
       if (live()) setCaptureFiles(m => new Map(m).set(cap.fingerprint, handle));
+    };
+    if (previous && cap.reload) {
+      const state = verdictState.current;
+      if (!state || sessionMutations.current.has(sid)) return;
+      const { launchItemKeys } = cap.reload;
+      const displayed = latest.current.captures.get(cap.fingerprint);
+      const resolveKey = (key: string) => launchItemKeys.has(key) ? launchItemKeys.get(key)!
+        : cap.size > previous.size ? cap.model.tokenIndex.get(key) ?? key : key;
+      // Flush the draft and drain queued writes before moving their keys. Lock the old capture while the move is queued.
+      noteFlush.current?.();
+      const commit = { state, fingerprint: cap.fingerprint };
+      state.reloading = cap.fingerprint;
+      setReloadCommit(commit);
+      try {
+        await enqueue(sid, state, async () => {
+          if (!live()) return;
+          const stored = await withStoreDeadline(signal => store.reloadCapture(rec, previous, resolveKey, signal));
+          state.reloadRevision = (state.reloadRevision ?? 0) + 1;
+          rememberHandle();
+          for (const [key, verdict] of state.stored) if (verdict.fingerprint === cap.fingerprint) state.stored.delete(key);
+          for (const verdict of stored) state.stored.set(storedVerdictKey(verdict), verdict);
+          state.latest = [...state.latest.filter(v => v.fingerprint !== cap.fingerprint), ...stored];
+
+          const failures = failedEdits.current.get(sid);
+          if (failures) {
+            const prefix = `verdict:${cap.fingerprint}|`;
+            const moved: [string, Error][] = [];
+            for (const [key, error] of failures) {
+              if (!key.startsWith(prefix)) continue;
+              if (error instanceof CaptureRevisionChanged) { failures.delete(key); continue; }
+              const fieldStart = key.lastIndexOf(':');
+              const oldKey = key.slice(prefix.length, fieldStart);
+              const newKey = resolveKey(oldKey);
+              if (newKey === null || newKey === oldKey) continue;
+              failures.delete(key);
+              moved.push([`${prefix}${newKey}${key.slice(fieldStart)}`, error]);
+            }
+            for (const [key, error] of moved) failures.set(key, error);
+            if (failures.size === 0) failedEdits.current.delete(sid);
+          }
+          if (verdictState.current === state) setAllVerdicts(state.latest);
+          if (!live()) return;
+          setCapRecs(recs => recs.map(r => r.fingerprint === rec.fingerprint ? { ...rec, added: previous.added } : r));
+          setLastVerdict(last => last?.fingerprint === rec.fingerprint && (
+            displayed?.contentHash !== previous.contentHash || last.restore.some(v => resolveKey(v.procKey) !== v.procKey)
+          ) ? null : last);
+          showCapture();
+        });
+      } finally {
+        state.reloading = undefined;
+        setReloadCommit(current => current === commit ? null : current);
+      }
+    } else {
+      await store.upsertCapture(rec, previous);
+      rememberHandle();
+      if (!live()) return;
+      const recs = await store.listCaptures(sid);
+      if (!live()) return;
+      setCapRecs(recs);
+      showCapture();
     }
-    if (!live()) return;
-    const recs = await store.listCaptures(sid);
-    if (!live()) return;
-    setCapRecs(recs);
-    setCaptures(m => touch(m, cap.fingerprint, cap));
-    setActiveFp(cap.fingerprint);
-    setSelected(null);
-    setSelectedItem(null);
-    setFocus(null);
-    setTriageOrigin(null);
-  }, [store]);
+  }, [store, enqueue]);
 
   const loadSources = useCallback((sources: CaptureLoad[]): Promise<void> => {
     const sid = sessionId.current;
@@ -471,15 +537,21 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
 
   const openSession = useCallback(async (id: string, acquire?: CaptureSource) => {
     if (sessionMutations.current.has(id)) return;
-    const request = { id };
+    const request = { id, routineRevision: 0 };
     openRequest.current = request;
     const saving = pendingEdits.current.get(id);
     let s: Session | undefined;
     let recs: CaptureRec[]; let vs: Verdict[]; let rs: RoutineRec[];
     try {
       s = (await store.listSessions()).find(x => x.id === id);
-      if (!s) return;
+      if (!s || openRequest.current !== request) return;
+      let routineRevision = request.routineRevision;
       [recs, vs, rs] = await Promise.all([store.listCaptures(id), store.listVerdicts(id), store.listRoutine(id)]);
+      // A mark can commit after the routine read starts, even while this session is closed.
+      while (openRequest.current === request && routineRevision !== request.routineRevision) {
+        routineRevision = request.routineRevision;
+        rs = await store.listRoutine(id);
+      }
     } catch (e) { report('Could not open the session', e); return; }
     if (openRequest.current !== request) return;
     gen.current++;   // loads still running for the previous session are now stale: stop their workers
@@ -588,11 +660,12 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   const save = useCallback((
     procIds: readonly ProcId[], fingerprint: string | undefined, field: VerdictEdit,
     change: (prev: Verdict | undefined, procId: ProcId) => { status: Status; note: string },
+    onCommitted?: (written: VerdictWrite[]) => void,
   ): Promise<Error | null> | undefined => {
-    const { session: s, active, captures: caps } = latest.current;
+    const { session: s, active, captures: caps, capRecs } = latest.current;
     const fp = fingerprint ?? active;
     const state = verdictState.current;
-    if (!s || !fp || !state || sessionId.current !== s.id || sessionMutations.current.has(s.id) || procIds.length === 0) return;
+    if (!s || !fp || !state || state.reloading === fp || sessionId.current !== s.id || sessionMutations.current.has(s.id) || procIds.length === 0) return;
     const cap = caps.get(fp);
     const previous = new Map(state.latest.filter(v => v.fingerprint === fp).map(v => [v.procKey, v]));
     const updated = now();
@@ -622,15 +695,17 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     state.latest = [...state.latest.filter(v => !edits.has(storedVerdictKey(v))), ...batch];
     const changed: VerdictField[] = field === 'both' ? ['status', 'note'] : [field];
     const fields = [...edits.keys()].flatMap(key => changed.map(name => verdictEditKey(key, name)));
-    let written: Verdict[] = [];
+    const revision = cap ?? capRecs.find(r => r.fingerprint === fp);
+    const capture = revision?.contentHash === undefined ? undefined : { size: revision.size, contentHash: revision.contentHash };
+    let written: VerdictWrite[] = [];
     return queueEdit(s.id, state, fields, async signal => {
       // Discarding a draft keeps the saved state, including any changes another tab made.
       if (field === 'note' && batch.every(v => v.note === (state.stored.get(storedVerdictKey(v))?.note ?? ''))) return;
       written = batch.length === 1
-        ? [await store.setVerdict(batch[0]!, signal, field)]
-        : await store.setVerdicts(batch, signal, field);
+        ? [await store.setVerdict(batch[0]!, signal, field, capture)]
+        : await store.setVerdicts(batch, signal, field, capture);
     }, error => {
-      if (!error) for (const v of written) state.stored.set(storedVerdictKey(v), v);
+      if (!error) for (const { verdict } of written) state.stored.set(storedVerdictKey(verdict), verdict);
       state.latest = state.latest.flatMap(v => {
         const key = storedVerdictKey(v);
         if (edits.get(key) !== v) return [v];   // a newer queued edit answers for its own result
@@ -641,47 +716,55 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       setAllVerdicts(state.latest);
       if (error instanceof StoreTimeout) setStoreError('Could not confirm the verdict was saved (the store is not responding); it may still be saved.');
       else if (error) report('Could not save the verdict', error);
-      else if (written.length > 0) setSession(cur => (cur && cur.updated < updated ? { ...cur, updated } : cur));
+      else if (written.length > 0) {
+        setSession(cur => (cur && cur.updated < updated ? { ...cur, updated } : cur));
+        onCommitted?.(written);
+      }
     });
   }, [store, queueEdit, report]);
 
   const setVerdict = useCallback(async (procId: ProcId, status: Status, note?: string, fingerprint?: string) => {
     await save([procId], fingerprint, note === undefined ? 'status' : 'both', prev => ({ status, note: note ?? prev?.note ?? '' }));
   }, [save]);
-  const toggleVerdict = useCallback((procId: ProcId, pressed: 'confirmed' | 'benign', fingerprint?: string) => {
+  const toggleVerdict = useCallback(async (procId: ProcId, pressed: 'confirmed' | 'benign', fingerprint?: string) => {
     const fp = fingerprint ?? latest.current.active;
+    if (!fp) return;
     // A grouped verdict applies to every member, clearing only when they all already have it.
-    const cap = fp ? latest.current.captures.get(fp) : undefined;
+    const cap = latest.current.captures.get(fp);
     const row = cap ? queueItemFor(cap.analysis, procId) : undefined;
     const covered = row && row.members.length > 1 ? row.members : [procId];
     const statuses = new Map(verdictState.current?.latest.filter(v => v.fingerprint === fp).map(v => [v.procKey, v.status]));
-    const restore = covered.map(id => ({ procKey: id, status: statuses.get(id) ?? 'unreviewed' as const }));
-    const from = groupVerdictStatus(restore, member => member.status);
-    const to = toggleStatus(from, pressed);
-    const done = save(covered, fp ?? undefined, 'status', prev => ({ status: to, note: prev?.note ?? '' }));
-    if (done && fp !== null) {
-      const name = verdictState.current?.latest.find(x => x.fingerprint === fp && x.procKey === covered[0])?.snapshot.name ?? covered[0]!;
-      const entry = { procKey: covered[0]!, fingerprint: fp, from, to, name, restore };
-      setLastVerdict(entry);
-      return done.then(error => {
-        if (error) setLastVerdict(current => current === entry ? null : current);
-      });
-    }
-    return Promise.resolve();
+    const to = toggleStatus(groupVerdictStatus(covered, id => statuses.get(id) ?? 'unreviewed'), pressed);
+    const generation = gen.current;
+    const action = verdictAction.current + 1;
+    const done = save(covered, fp, 'status', prev => ({ status: to, note: prev?.note ?? '' }), written => {
+      if (gen.current !== generation || verdictAction.current !== action) return;
+      const restore = written.map(({ verdict, previousStatus }) => ({ procKey: verdict.procKey, status: previousStatus }));
+      const { procKey, snapshot } = written[0]!.verdict;
+      setLastVerdict({ procKey, fingerprint: fp, from: groupVerdictStatus(restore, member => member.status), to, name: snapshot.name, restore });
+    });
+    if (!done) return;
+    verdictAction.current = action;
+    setLastVerdict(null);
+    await done;
   }, [save]);
   const lastVerdictRef = useRef(lastVerdict);
   lastVerdictRef.current = lastVerdict;
   const undoLastVerdict = useCallback(async () => {
     const lv = lastVerdictRef.current;
-    if (!lv) return;
+    if (!lv || verdictState.current?.reloading === lv.fingerprint) return;
     const generation = gen.current;
+    const action = verdictAction.current;
     setLastVerdict(null);
     if (lv.fingerprint === latest.current.active) selectKey(lv.procKey);
     const statuses = new Map(lv.restore.map(r => [r.procKey, r.status]));
     const error = await save([...statuses.keys()], lv.fingerprint, 'status', (prev, id) => ({ status: statuses.get(id)!, note: prev?.note ?? '' }));
-    if (error && gen.current === generation) setLastVerdict(current => current ?? lv);
+    if (error && gen.current === generation && verdictAction.current === action) setLastVerdict(current => current ?? lv);
   }, [save, selectKey]);
-  const setNote = useCallback(async (procId: ProcId, note: string, fingerprint: string) => {
+  const setNote = useCallback(async (procId: ProcId, note: string, fingerprint: string, revision?: CaptureRevision) => {
+    // An editor unmounting after Reload still owns the key from the capture it was opened on.
+    const current = latest.current.captures.get(fingerprint) ?? latest.current.capRecs.find(r => r.fingerprint === fingerprint);
+    if (revision && (current?.size !== revision.size || current.contentHash !== revision.contentHash)) return false;
     return (await save([procId], fingerprint, 'note', prev => ({ status: prev?.status ?? 'unreviewed', note }))) === null;
   }, [save]);
 
@@ -692,6 +775,15 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       return verdictState.current?.stored.get(key)?.note ?? '';
     }
     return undefined;
+  }, []);
+
+  const publishRoutineChange = useCallback((id: string, key: string, mark: RoutineRec | null) => {
+    const opening = openRequest.current;
+    if (opening?.id === id) opening.routineRevision++;
+    if (sessionId.current === id) setRoutine(list => {
+      const others = list.filter(r => r.programKey !== key);
+      return mark ? [...others, mark] : others;
+    });
   }, []);
 
   const addRoutine = useCallback(async (img: Image): Promise<boolean> => {
@@ -712,20 +804,22 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     }
     if (warn.length > 0 && !window.confirm(`${warn.join(' ')} Mark it anyway?`)) return false;
     const rec: RoutineRec = { sessionId: sid, programKey: key, label: name, added: now() };
-    const error = await queueEdit(sid, state, [`routine:${key}`], signal => store.addRoutine(rec, signal));
+    const error = await queueEdit(sid, state, [`routine:${key}`], signal => store.addRoutine(rec, signal), error => {
+      if (!error) publishRoutineChange(sid, key, rec);
+    });
     if (error) { report('Could not save the routine mark', error); return false; }
-    if (sessionId.current === sid) setRoutine(list => [...list.filter(r => r.programKey !== key), rec]);
     return true;
-  }, [store, queueEdit, report]);
+  }, [store, queueEdit, publishRoutineChange, report]);
 
   const removeRoutine = useCallback(async (key: string) => {
     const sid = sessionId.current;
     const state = verdictState.current;
     if (!sid || !state || sessionMutations.current.has(sid)) return;
-    const error = await queueEdit(sid, state, [`routine:${key}`], signal => store.removeRoutine(sid, key, signal));
+    const error = await queueEdit(sid, state, [`routine:${key}`], signal => store.removeRoutine(sid, key, signal), error => {
+      if (!error) publishRoutineChange(sid, key, null);
+    });
     if (error) { report('Could not remove the routine mark', error); return; }
-    if (sessionId.current === sid) setRoutine(list => list.filter(r => r.programKey !== key));
-  }, [store, queueEdit, report]);
+  }, [store, queueEdit, publishRoutineChange, report]);
 
   const dismissStoreError = useCallback(() => { setStoreError(null); }, []);
 
@@ -735,6 +829,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     session, capRecs, captures, active, capture, view, allVerdicts, prepareExport, registerNoteFlush, verdicts, routine, routineKeys, triage,
     triageOrigin, returnToTriage, lastVerdict, undoLastVerdict,
     selected, selectedItem, focusId: focus?.id ?? null, focusNonce: focus?.n ?? 0, triageFilters, updateTriageFilters, progress, loadError, exportOpts, setExportOpts, openSession, closeSession, loadFiles, loadFilesFrom, captureFiles, reloadCaptures, setActive, setView: changeView,
+    captureEditLocked: reloadCommit !== null && reloadCommit.state === verdictState.current && reloadCommit.fingerprint === active,
     setVerdict, toggleVerdict, setNote, savedNoteAfterFailure, addRoutine, removeRoutine, selectProc, selectItem, showInTree,
   };
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;

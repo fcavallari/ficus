@@ -39,7 +39,7 @@ function UndoLine() {
       {here && (
         <>
           <span className="truncate"><strong>{lv.name}</strong>: {VERDICT_LABEL[lv.from]} → <span className={`st-${lv.to}`}>{VERDICT_LABEL[lv.to]}</span></span>
-          <button className="link" onClick={() => { void c.undoLastVerdict(); }}>Undo <kbd>u</kbd></button>
+          <button className="link" disabled={c.captureEditLocked} onClick={() => { void c.undoLastVerdict(); }}>Undo <kbd>u</kbd></button>
         </>
       )}
     </div>
@@ -115,6 +115,7 @@ export function TriageView() {
       choose(rows[next]!.item);
     };
     const action = triageAction(e.key);
+    if (c.captureEditLocked && (action === 'confirm' || action === 'benign' || action === 'undo')) return;
     // A held key repeats: c, b and u toggle, so each repeat would flip the verdict again (and write it again). Only the
     // first press counts; held arrows and j/k keep moving.
     if (e.repeat && (action === 'confirm' || action === 'benign' || action === 'undo')) return;

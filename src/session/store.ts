@@ -6,15 +6,22 @@ export type VerdictEdit = 'status' | 'note' | 'both';
 export interface Session { id: string; name: string; created: string; updated: string }
 export interface CaptureRec { sessionId: string; fingerprint: string; fileName: string; size: number;
   events: number; processes: number; flagged: number; added: string; contentHash?: string }
+export type CaptureRevision = Pick<CaptureRec, 'size' | 'contentHash'>;
+type CaptureIdentity = CaptureRevision & Pick<CaptureRec, 'fingerprint'>;
 export interface VerdictSnapshot { name: string; path: string | null; args: string[] | null;
   ruleIds: string[]; severity: Severity | null; startTime: string | null }
 /** `procKey` is the process's ProcId (its first token). */
 export interface Verdict { sessionId: string; fingerprint: string; procKey: string; status: Status;
   note: string; updated: string; snapshot: VerdictSnapshot }
+export interface VerdictWrite { verdict: Verdict; previousStatus: Status }
 export interface RoutineRec { sessionId: string; programKey: string; label: string; added: string }
 
 export class SessionRevisionChanged extends Error {
   constructor() { super('This session changed while you were reviewing the backup.'); }
+}
+
+export class CaptureRevisionChanged extends Error {
+  constructor() { super('This capture changed in another tab. Reload it before editing its reviews.'); }
 }
 
 export interface Store {
@@ -25,12 +32,14 @@ export interface Store {
   /** Bumps `updated` to now (a capture was added or a verdict changed). No-op for an unknown id. */
   touchSession(id: string): Promise<void>;
   deleteSession(id: string): Promise<void>;
-  /** Updates a capture in an existing session, keeping its original `added` timestamp on reload. */
-  upsertCapture(rec: CaptureRec): Promise<'added' | 'updated'>;
+  /** Updates a capture in an existing session. For Reload, checks the original capture inside the write transaction. */
+  upsertCapture(rec: CaptureRec, previous?: CaptureIdentity): Promise<'added' | 'updated'>;
+  /** Updates a verified prefix and moves its saved verdicts in the same transaction. */
+  reloadCapture(rec: CaptureRec, previous: CaptureIdentity, resolveKey: (key: string) => string | null, signal?: AbortSignal): Promise<Verdict[]>;
   listCaptures(sessionId: string): Promise<CaptureRec[]>;
-  setVerdict(v: Verdict, signal?: AbortSignal, field?: VerdictEdit): Promise<Verdict>;
-  /** Merges edited fields and advances the session revision in one transaction. Returns the committed rows. */
-  setVerdicts(verdicts: readonly Verdict[], signal?: AbortSignal, field?: VerdictEdit): Promise<Verdict[]>;
+  setVerdict(v: Verdict, signal?: AbortSignal, field?: VerdictEdit, capture?: CaptureRevision): Promise<VerdictWrite>;
+  /** Merges edited fields and advances the session revision atomically. Returns each committed row and its prior status. */
+  setVerdicts(verdicts: readonly Verdict[], signal?: AbortSignal, field?: VerdictEdit, capture?: CaptureRevision): Promise<VerdictWrite[]>;
   listVerdicts(sessionId: string, fingerprint?: string): Promise<Verdict[]>;
   /** Writes the mark and bumps its session's updated time in one transaction. */
   addRoutine(r: RoutineRec, signal?: AbortSignal): Promise<void>;
@@ -75,6 +84,29 @@ const nextUpdated = (previous: string): string =>
 const abortTransaction = (tx: { abort(): void }): void => {
   try { tx.abort(); } catch { /* the transaction already ended */ }
 };
+
+const sameCaptureRevision = (current: CaptureRevision | undefined, expected: CaptureRevision): boolean =>
+  current?.size === expected.size && current.contentHash === expected.contentHash;
+
+function moveVerdicts(verdicts: Verdict[], resolveKey: (key: string) => string | null) {
+  const moved: string[] = [];
+  const byKey = new Map<string, { verdict: Verdict; notes: Set<string> }>();
+  const destinations = new Set<string>();
+  // In a merged exec chain, keep the latest verdict and retain distinct notes from both former rows.
+  for (const verdict of verdicts.sort((a, b) => b.updated.localeCompare(a.updated))) {
+    const procKey = resolveKey(verdict.procKey);
+    if (procKey === null) throw new Error('Reload could not match a reviewed launch item to the updated capture.');
+    if (procKey !== verdict.procKey) {
+      moved.push(verdict.procKey);
+      destinations.add(procKey);
+    }
+    const group = byKey.get(procKey) ?? { verdict: { ...verdict, procKey }, notes: new Set<string>() };
+    if (verdict.note) group.notes.add(verdict.note);
+    byKey.set(procKey, group);
+  }
+  const remapped = [...byKey.values()].map(({ verdict, notes }) => ({ ...verdict, note: [...notes].join('\n\n') }));
+  return { moved, updated: remapped.filter(v => destinations.has(v.procKey)), verdicts: remapped };
+}
 
 /** `name` exists for test isolation; the app uses the default. */
 export async function openStore(name: string = DB_NAME): Promise<Store> {
@@ -137,13 +169,14 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
     }
   };
 
-  const setVerdicts = async (verdicts: readonly Verdict[], signal?: AbortSignal, field: VerdictEdit = 'both'): Promise<Verdict[]> => {
+  const setVerdicts = async (verdicts: readonly Verdict[], signal?: AbortSignal, field: VerdictEdit = 'both', capture?: CaptureRevision): Promise<VerdictWrite[]> => {
     const first = verdicts[0];
     if (!first) return [];
     if (verdicts.some(v => v.sessionId !== first.sessionId)) throw new Error('verdicts must belong to the same session');
+    if (capture && verdicts.some(v => v.fingerprint !== first.fingerprint)) throw new Error('verdicts must belong to the same capture');
     const db = await conn();
     signal?.throwIfAborted();
-    const tx = db.transaction(['sessions', 'verdicts'], 'readwrite');
+    const tx = db.transaction(capture ? ['sessions', 'verdicts', 'captures'] : ['sessions', 'verdicts'], 'readwrite');
     const abort = () => abortTransaction(tx);
     signal?.addEventListener('abort', abort, { once: true });
     const sessions = tx.objectStore('sessions');
@@ -154,21 +187,85 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
     try {
       const session = await sessions.get(first.sessionId);
       if (!session) throw new Error(`no such session: ${first.sessionId}`);
-      const committed = field === 'both' ? [...verdicts] : await Promise.all(verdicts.map(async verdict => {
+      if (capture) {
+        const current = await tx.objectStore('captures').get([first.sessionId, first.fingerprint]);
+        if (!sameCaptureRevision(current, capture)) throw new CaptureRevisionChanged();
+      }
+      const committed = await Promise.all(verdicts.map(async (verdict): Promise<VerdictWrite> => {
         const old = await rows.get([verdict.sessionId, verdict.fingerprint, verdict.procKey]);
+        const previousStatus = old?.status ?? 'unreviewed';
         return {
-          ...verdict,
-          status: field === 'status' ? verdict.status : old?.status ?? 'unreviewed',
-          note: field === 'note' ? verdict.note : old?.note ?? '',
-        } satisfies Verdict;
+          verdict: {
+            ...verdict,
+            status: field === 'note' ? previousStatus : verdict.status,
+            note: field === 'status' ? old?.note ?? '' : verdict.note,
+          },
+          previousStatus,
+        };
       }));
-      for (const verdict of committed) pending.push(rows.put(verdict));
+      for (const { verdict } of committed) pending.push(rows.put(verdict));
       pending.push(sessions.put({ ...session, updated: nextUpdated(session.updated) }));
       await Promise.all(pending);
       return committed;
     } catch (e) {
       abort();
       await Promise.allSettled(pending);
+      throw e;
+    } finally {
+      signal?.removeEventListener('abort', abort);
+    }
+  };
+
+  const writeCapture = async (rec: CaptureRec, reload?: {
+    previous: CaptureIdentity; resolveKey?: (key: string) => string | null;
+  }, signal?: AbortSignal) => {
+    const db = await conn();
+    signal?.throwIfAborted();
+    const tx = db.transaction(reload?.resolveKey ? ['sessions', 'captures', 'verdicts'] : ['sessions', 'captures'], 'readwrite');
+    const abort = () => abortTransaction(tx);
+    signal?.addEventListener('abort', abort, { once: true });
+    const captures = tx.objectStore('captures');
+    const sessions = tx.objectStore('sessions');
+    const write = async () => {
+      const [prev, session] = await Promise.all([
+        captures.get([rec.sessionId, rec.fingerprint]),
+        sessions.get(rec.sessionId),
+      ]);
+      if (!session) throw new Error('This session no longer exists. Open another session to load the capture.');
+      let verdicts: Verdict[] = [];
+      const alreadySaved = sameCaptureRevision(prev, rec);
+      if (reload) {
+        const sameKey = rec.fingerprint === reload.previous.fingerprint;
+        const source = sameKey ? prev : await captures.get([rec.sessionId, reload.previous.fingerprint]);
+        // An identical result may already be saved. A different revision under either key must survive this reload.
+        const expectedSource = sameCaptureRevision(source, reload.previous) || (sameKey && alreadySaved);
+        if (!expectedSource || (!sameKey && prev && !alreadySaved)) {
+          throw new Error('This capture changed while it was loading. Reload it again.');
+        }
+      }
+      if (reload?.resolveKey) {
+        const rows = tx.objectStore('verdicts');
+        verdicts = await rows.getAll(prefixRange(rec.sessionId, rec.fingerprint));
+        // An identical result may already have moved the reviews.
+        if (!alreadySaved) {
+          const changes = moveVerdicts(verdicts, reload.resolveKey);
+          await Promise.all(changes.moved.map(key => rows.delete([rec.sessionId, rec.fingerprint, key])));
+          await Promise.all(changes.updated.map(async verdict => rows.put(verdict)));
+          verdicts = changes.verdicts;
+        }
+      }
+      await Promise.all([
+        captures.put(prev ? { ...rec, added: prev.added } : rec),
+        sessions.put({ ...session, updated: nextUpdated(session.updated) }),
+      ]);
+      return { added: !prev, verdicts };
+    };
+    try {
+      const [result] = await Promise.all([write(), tx.done]);
+      return result;
+    } catch (e) {
+      abort();
+      await tx.done.catch(() => { /* report the original error */ });
       throw e;
     } finally {
       signal?.removeEventListener('abort', abort);
@@ -220,27 +317,14 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
         tx.done,
       ]);
     },
-    async upsertCapture(rec) {
-      const tx = (await conn()).transaction(['sessions', 'captures'], 'readwrite');
-      const captures = tx.objectStore('captures');
-      const sessions = tx.objectStore('sessions');
-      const [prev, session] = await Promise.all([
-        captures.get([rec.sessionId, rec.fingerprint]),
-        sessions.get(rec.sessionId),
-      ]);
-      if (!session) {
-        await tx.done;
-        throw new Error('This session no longer exists. Open another session to load the capture.');
-      }
-      await Promise.all([
-        captures.put(prev ? { ...rec, added: prev.added } : rec),
-        sessions.put({ ...session, updated: nextUpdated(session.updated) }),
-        tx.done,
-      ]);
-      return prev ? 'updated' : 'added';
+    async upsertCapture(rec, previous) {
+      return (await writeCapture(rec, previous && { previous })).added ? 'added' : 'updated';
+    },
+    async reloadCapture(rec, previous, resolveKey, signal) {
+      return (await writeCapture(rec, { previous, resolveKey }, signal)).verdicts;
     },
     listCaptures: async sessionId => (await conn()).getAll('captures', prefixRange(sessionId)),
-    setVerdict: async (v, signal, field) => (await setVerdicts([v], signal, field))[0]!,
+    setVerdict: async (v, signal, field, capture) => (await setVerdicts([v], signal, field, capture))[0]!,
     setVerdicts,
     listVerdicts: async (sessionId, fingerprint) =>
       (await conn()).getAll('verdicts', fingerprint === undefined ? prefixRange(sessionId) : prefixRange(sessionId, fingerprint)),

@@ -8,6 +8,7 @@ import { queueItemFor } from '../rules/group';
 import { MITRE_NAMES } from '../rules/mitre';
 import type { Severity } from '../rules/rules';
 import { NO_IDENTITY, programKey } from '../session/routine';
+import type { CaptureRevision } from '../session/store';
 import { LaunchItem } from './LaunchItem';
 import { defaultAnchor } from './nearby';
 import { NearbyPanel } from './NearbyPanel';
@@ -316,10 +317,11 @@ const NOTE_DEBOUNCE_MS = 500;
  * goes to the capture and process the note was opened on (`fingerprint`, `vkey`), never to whatever is active by then:
  * a capture that finishes loading switches the active capture and unmounts this field while the user is still typing.
  */
-function Note({ vkey, fingerprint, saved, noteRef }: {
+function Note({ vkey, fingerprint, saved, noteRef, revision }: {
   vkey: string; fingerprint: string; saved: string; noteRef: RefObject<HTMLTextAreaElement | null>;
+  revision?: CaptureRevision;
 }) {
-  const { registerNoteFlush, setNote, savedNoteAfterFailure } = useSession();
+  const { registerNoteFlush, setNote, savedNoteAfterFailure, captureEditLocked } = useSession();
   const [text, setText] = useState(saved);
   const textRef = useRef(saved);
   const savedRef = useRef(saved);
@@ -352,7 +354,7 @@ function Note({ vkey, fingerprint, saved, noteRef }: {
     if (!pending.current && text === (failed ?? savedRef.current) && (failed === undefined || !changed)) return;
     const request = { text };
     pending.current = request;
-    void live.current.setNote(vkey, text, fingerprint).then(committed => {
+    void live.current.setNote(vkey, text, fingerprint, revision).then(committed => {
       if (pending.current !== request) return;
       pending.current = null;
       if (committed) savedRef.current = text;
@@ -381,7 +383,7 @@ function Note({ vkey, fingerprint, saved, noteRef }: {
   return (
     <>
       <label className="note-label">Note
-        <textarea ref={noteRef} rows={3} value={text}
+        <textarea ref={noteRef} rows={3} value={text} readOnly={captureEditLocked}
           onChange={e => {
             edit(e.target.value);
             clearTimeout(timer.current);
@@ -390,7 +392,7 @@ function Note({ vkey, fingerprint, saved, noteRef }: {
           onBlur={e => { if (!discardRef.current || e.relatedTarget !== discardRef.current) flush.current(); }} />
       </label>
       {savedNoteAfterFailure(vkey, fingerprint) !== undefined && (
-        <button ref={discardRef} className="link small" onClick={discard}>Discard failed note edit</button>
+        <button ref={discardRef} className="link small" disabled={captureEditLocked} onClick={discard}>Discard failed note edit</button>
       )}
     </>
   );
@@ -402,6 +404,7 @@ function Actions({ vkey, p, status, statusLabel = 'Verdict', noteRef }: {
   const c = useSession();
   const showShortcuts = c.view === 'triage';
   const fingerprint = c.active ?? '';
+  const revision = c.capture?.contentHash === undefined ? undefined : { size: c.capture.size, contentHash: c.capture.contentHash };
   const verdict = c.verdicts.get(vkey);
   const img = p ? latestImage(p) : undefined;
   const pkey = img ? programKey(img) : null;
@@ -411,8 +414,8 @@ function Actions({ vkey, p, status, statusLabel = 'Verdict', noteRef }: {
     <Section id="d-actions" title="Actions">
       <p className="small status-line"><span className="muted">{statusLabel}: </span><strong className={`st-${status}`}>{VERDICT_LABEL[status]}</strong></p>
       <div className="row">
-        <button className="primary" aria-pressed={status === 'confirmed'} onClick={() => { void c.toggleVerdict(vkey, 'confirmed'); }}>Mark suspicious{showShortcuts && <> <kbd>c</kbd></>}</button>
-        <button aria-pressed={status === 'benign'} onClick={() => { void c.toggleVerdict(vkey, 'benign'); }}>Mark benign{showShortcuts && <> <kbd>b</kbd></>}</button>
+        <button className="primary" disabled={c.captureEditLocked} aria-pressed={status === 'confirmed'} onClick={() => { void c.toggleVerdict(vkey, 'confirmed'); }}>Mark suspicious{showShortcuts && <> <kbd>c</kbd></>}</button>
+        <button disabled={c.captureEditLocked} aria-pressed={status === 'benign'} onClick={() => { void c.toggleVerdict(vkey, 'benign'); }}>Mark benign{showShortcuts && <> <kbd>b</kbd></>}</button>
         {p && (pkey !== null && c.routineKeys.has(pkey)
           ? <button onClick={() => { void c.removeRoutine(pkey); }}>Stop treating as routine</button>
           : <button disabled={noIdentity} title={noIdentity ? 'No signing ID, team ID or path: it cannot be told apart from other programs' : undefined}
@@ -421,7 +424,8 @@ function Actions({ vkey, p, status, statusLabel = 'Verdict', noteRef }: {
       </div>
       {p && <p className="muted small">“Treat as routine” hides every run of this program, in every capture of this session, except rows with a high or persistence finding.</p>}
       {keptWhy && <p className="small warn">This program is marked routine, but this row stays visible: {keptWhy}.</p>}
-      <Note key={`${fingerprint}:${vkey}`} vkey={vkey} fingerprint={fingerprint} saved={verdict?.note ?? ''} noteRef={noteRef} />
+      <Note key={`${fingerprint}:${revision?.contentHash}:${vkey}`} vkey={vkey} fingerprint={fingerprint} revision={revision}
+        saved={verdict?.note ?? ''} noteRef={noteRef} />
       <p className="muted small">
         {showShortcuts && <>Press <kbd>n</kbd> to jump to the note. </>}
         Press the same verdict again to clear it once every member of the row has it.

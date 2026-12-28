@@ -34,6 +34,8 @@ export interface TimelineEvent {
   /** The other process of a fork: the parent (fork) or the child (spawn). */
   other?: ProcId;
   persistenceId?: string;
+  /** The recorded launch item shared by its appearances on different process timelines. */
+  launchItem?: PersistenceItem;
   /** For a launch item: how this process figures in it (several processes can, for one registration). */
   role?: 'emitter' | 'instigator' | 'app';
   /** Findings that cite exactly this event: an exec by its image, a launch item by its id. */
@@ -138,7 +140,7 @@ function eventsOf(cap: LoadedCapture, p: Process, out: TimelineEvent[]): void {
     const role = item.app === p.id ? 'app' : item.instigator === p.id ? 'instigator' : 'emitter';
     out.push({ role,
       key: `${p.id}:btm:${item.id}`, seq: item.seq, time: item.time, kind: item.kind === 'add' ? 'btm_add' : 'btm_remove', proc: p.id,
-      path: item.plistPath ?? item.executablePath ?? item.appPath, persistenceId: item.id,
+      path: item.plistPath ?? item.executablePath ?? item.appPath, persistenceId: item.id, launchItem: item,
       findings: itemFindings(cap).get(item.id) ?? [],
     });
   }

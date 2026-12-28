@@ -135,8 +135,13 @@ function TimelineInner({ cap, queue }: { cap: LoadedCapture; queue: QueueItem[] 
   const overview = useMemo(() => overviewOf(L), [L]);
   const utc = cap.model.stats.firstTime?.endsWith('Z') ?? true;
 
-  const [win, setWin] = useState<Win>([L.t0, L.t1]);
-  const w = clamp(win, L.t0, L.t1);
+  // Full range follows the capture as it grows. Only an explicit zoom stores time bounds.
+  const [win, setWin] = useState<Win | null>(null);
+  const w: Win = win === null ? [L.t0, L.t1] : clamp(win, L.t0, L.t1);
+  const zoomTo = (bounds: Win) => {
+    const next = clamp(bounds, L.t0, L.t1);
+    setWin(next[0] === L.t0 && next[1] === L.t1 ? null : next);
+  };
   const [at, setAt] = useState<number | null>(null);   // index into L.moments
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
@@ -166,6 +171,7 @@ function TimelineInner({ cap, queue }: { cap: LoadedCapture; queue: QueueItem[] 
     if (!mo) return;
     setAt(i);
     setWin(cur => {
+      if (cur === null) return cur;
       const cw = clamp(cur, L.t0, L.t1);
       if (mo.ms >= cw[0] && mo.ms <= cw[1]) return cur;
       const span = cw[1] - cw[0];
@@ -213,13 +219,13 @@ function TimelineInner({ cap, queue }: { cap: LoadedCapture; queue: QueueItem[] 
     const mid = now !== null && now >= w[0] && now <= w[1] ? now : (w[0] + w[1]) / 2;
     const span = (w[1] - w[0]) * f;
     const k = (mid - w[0]) / (w[1] - w[0]);
-    setWin(clamp([mid - span * k, mid + span * (1 - k)], L.t0, L.t1));
+    zoomTo([mid - span * k, mid + span * (1 - k)]);
   };
   const fitSelected = () => {
     if (selLane < 0) return;
     const l = L.lanes[selLane]!;
     const pad = Math.max((l.endMs - l.startMs) * 0.06, MIN_SPAN);
-    setWin(clamp([l.startMs - pad, l.endMs + pad], L.t0, L.t1));
+    zoomTo([l.startMs - pad, l.endMs + pad]);
   };
 
   const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -257,8 +263,8 @@ function TimelineInner({ cap, queue }: { cap: LoadedCapture; queue: QueueItem[] 
     if (Math.abs(b.x1 - b.x0) < 4) {
       const mid = ovMs(b.x0);
       const span = w[1] - w[0];
-      setWin(clamp([mid - span / 2, mid + span / 2], L.t0, L.t1));
-    } else setWin(clamp([ovMs(Math.min(b.x0, b.x1)), ovMs(Math.max(b.x0, b.x1))], L.t0, L.t1));
+      zoomTo([mid - span / 2, mid + span / 2]);
+    } else zoomTo([ovMs(Math.min(b.x0, b.x1)), ovMs(Math.max(b.x0, b.x1))]);
   };
 
   const X = (ms: number) => ((ms - w[0]) / (w[1] - w[0])) * chartW;
@@ -336,7 +342,7 @@ function TimelineInner({ cap, queue }: { cap: LoadedCapture; queue: QueueItem[] 
               <span className="tl-zoom">
                 <button className="small-btn" onClick={() => { zoom(2); }} disabled={whole} aria-label="Zoom out" title="Zoom out">−</button>
                 <button className="small-btn" onClick={() => { zoom(0.5); }} aria-label="Zoom in" title="Zoom in (or drag across the strip)">+</button>
-                <button className="small-btn" onClick={() => { setWin([L.t0, L.t1]); }} disabled={whole}>Full range</button>
+                <button className="small-btn" onClick={() => { setWin(null); }} disabled={win === null}>Full range</button>
                 <button className="small-btn" onClick={fitSelected} disabled={selLane < 0} title="Zoom to the selected process's lifetime">Fit selected</button>
               </span>
             </span>

@@ -39,6 +39,35 @@ test('verdicts scoped to session and fingerprint', async () => {
   expect(await store.listVerdicts(a.id, 'fp')).toHaveLength(1);
 });
 
+test('Reload merges reviews that now belong to one exec chain and can be retried', async () => {
+  const { id } = await store.createSession('lab');
+  const before = { ...rec(id, 'fp', 100), contentHash: 'before' };
+  const after = { ...before, size: 200, contentHash: 'after' };
+  await store.upsertCapture(before);
+  await store.setVerdicts([
+    { ...verdict(id, 'fp', '800:1', 'confirmed'), note: 'First image', updated: '2026-01-01' },
+    { ...verdict(id, 'fp', '800:2', 'benign'), note: 'Second image', updated: '2026-01-02' },
+  ]);
+
+  await store.reloadCapture(after, before, () => '800:1');
+  await store.reloadCapture(after, before, () => { throw new Error('Already migrated'); });
+  expect(await store.listVerdicts(id)).toMatchObject([
+    { procKey: '800:1', status: 'benign', note: 'Second image\n\nFirst image' },
+  ]);
+});
+
+test.each(['original', 'destination'] as const)('a Reload with a new fingerprint preserves a changed %s capture', async key => {
+  const { id } = await store.createSession('lab');
+  const original = { ...rec(id, 'original', 100), contentHash: 'original' };
+  const destination = { ...rec(id, 'destination', 120), contentHash: 'destination' };
+  await store.upsertCapture(original);
+  await store.upsertCapture({ ...rec(id, key, 200), contentHash: 'newer' });
+  const before = await store.readSession(id);
+
+  await expect(store.upsertCapture(destination, original)).rejects.toThrow(/capture changed while it was loading/i);
+  expect(await store.readSession(id)).toEqual(before);
+});
+
 test('a failed verdict batch rolls back earlier members and the session timestamp', async () => {
   const s = await store.createSession('batch');
   const first = verdict(s.id, 'fp', 'p1', 'benign');

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { reportMarkdown } from '../report/markdown';
 import { buildReport, reportFileName } from '../report/report';
+import { checkExportCaptures } from '../session/export';
 import { downloadText } from './download';
 import { useSession } from './session-context';
 
@@ -23,12 +24,14 @@ export function useReportExport(): ReportExport {
   const write = async () => {
     setDone(null); setError(null);
     const session = c.session!;
-    const missing = c.capRecs.filter(r => !c.captures.has(r.fingerprint));
     try {
-      const [verdicts, routine] = await c.prepareExport(session.id)(() =>
-        Promise.all([c.store.listVerdicts(session.id), c.store.listRoutine(session.id)]));
+      const saved = await c.prepareExport(session.id)(() => c.store.readSession(session.id));
+      if (!saved) throw new Error('This session no longer exists.');
+      checkExportCaptures(saved.captures, c.captures);
+      const missing = saved.captures.filter(r => !c.captures.has(r.fingerprint));
       const report = buildReport(
-        { session, capRecs: c.capRecs, loaded: c.captures, verdicts, routineKeys: new Set(routine.map(r => r.programKey)) },
+        { session: saved.session, capRecs: saved.captures, loaded: c.captures, verdicts: saved.verdicts,
+          routineKeys: new Set(saved.routine.map(r => r.programKey)) },
         { redactArgs: c.exportOpts.redactArgs, generated: new Date().toISOString() },
       );
       const md = reportFileName(session, 'md');
