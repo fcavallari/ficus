@@ -5,6 +5,7 @@ import type { CaptureModel, Process } from '../src/model/types';
 import { model, procByPid } from './helpers';
 import type { FixtureName } from './fixtures';
 import { realTest } from './real';
+import { capture, op, persistenceItem } from './synth';
 
 const esLab = () => model('es-lab.jsonl');
 
@@ -31,6 +32,31 @@ realTest('persistence item attributed to the plist creator', () => {
 realTest('GoogleUpdater item has no creator in capture', () => {
   const m = esLab();
   expect(m.persistence.find(p => p.plistPath?.includes('GoogleUpdater'))!.creator).toBeNull();
+});
+
+test('repeated registrations use the latest earlier write to the same plist', () => {
+  const path = '/Users/u/Library/LaunchAgents/example.plist';
+  const earlier = proc('100:1', 1, { fileOps: [op('create', path, 10)] });
+  const firstTie = proc('200:1', 2, { fileOps: [
+    op('rename', '/tmp/example.plist', 20, path),
+    op('copy', '/tmp/example.plist', 35, path),
+  ] });
+  const secondTie = proc('300:1', 3, { fileOps: [
+    op('copy', '/tmp/example.plist', 20, path),
+    op('create', path, 30),
+    op('create', '/Users/u/Library/LaunchAgents/other.plist', 38),
+    op('write', path, 39),
+  ] });
+  const registrations = [35, 10, 20, 21, 30, 31, 40].map(seq =>
+    persistenceItem({ id: `btm:${seq}`, seq, plistPath: path.replace('/Users/', '/users/') }));
+  // Process order does not order the writes by sequence. It only breaks an equal-sequence tie.
+  const m = capture([firstTie, secondTie, earlier], registrations);
+
+  resolveRelations(m);
+
+  expect(registrations.map(item => item.creator)).toEqual([
+    secondTie.id, null, earlier.id, firstTie.id, firstTie.id, secondTie.id, firstTie.id,
+  ]);
 });
 realTest('ancestry of osascript reaches zsh 35213', () => {
   const m = esLab();

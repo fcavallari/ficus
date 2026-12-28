@@ -165,24 +165,34 @@ export function resolveRelations(m: CaptureModel): void {
   // Pass C: persistence creators. A plist lands by a create, a rename or a copy (clone or copyfile, which is how `cp`
   // copies on a modern Mac): the same destinations persistence-plist counts (landedAt in rules.ts).
   const writers = new Map<string, { seq: number; proc: ProcId }[]>();
+  for (const item of m.persistence) {
+    item.creator = null;
+    if (item.plistPath === null) continue;
+    const key = normPath(item.plistPath);
+    if (!writers.has(key)) writers.set(key, []);
+  }
+  if (writers.size === 0) return;
+
   for (const p of procs) {
     for (const op of p.fileOps) {
       const target = op.kind === 'create' ? op.path : op.kind === 'rename' || op.kind === 'copy' ? op.toPath : undefined;
       if (target === undefined) continue;
-      const key = normPath(target);
-      const list = writers.get(key);
-      const entry = { seq: op.seq, proc: p.id };
-      if (list) list.push(entry);
-      else writers.set(key, [entry]);
+      writers.get(normPath(target))?.push({ seq: op.seq, proc: p.id });
     }
   }
+  // Stable descending order keeps the first collected writer in a sequence tie.
+  for (const list of writers.values()) list.sort((a, b) => b.seq - a.seq);
   for (const item of m.persistence) {
-    if (item.plistPath === null) { item.creator = null; continue; }
-    let best: { seq: number; proc: ProcId } | undefined;
-    for (const w of writers.get(normPath(item.plistPath)) ?? []) {
-      if (w.seq < item.seq && (!best || w.seq > best.seq)) best = w;
+    if (item.plistPath === null) continue;
+    const list = writers.get(normPath(item.plistPath))!;
+    let lo = 0, hi = list.length;
+    // The first writer below this sequence is the latest one strictly before the registration.
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (list[mid]!.seq < item.seq) hi = mid;
+      else lo = mid + 1;
     }
-    item.creator = best ? best.proc : null;
+    item.creator = list[lo]?.proc ?? null;
   }
 }
 
