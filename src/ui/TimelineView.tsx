@@ -41,6 +41,7 @@ const SCOPES: { value: LaneScope; label: string }[] = [
 ];
 
 type Win = readonly [number, number];
+const laneOptionId = (id: ProcId): string => `timeline-lane-${id}`;
 
 /** Event density and flagged events in the shown lanes, binned across the timeline's full time range. */
 function overviewOf(L: Lanes): { counts: number[]; max: number; flags: { at: number; s: Severity }[] } {
@@ -273,6 +274,10 @@ function TimelineInner({ cap, queue }: { cap: LoadedCapture; queue: QueueItem[] 
 
   // Which rows are drawn: the virtual window, or every row where the list is not laid out (no virtualization).
   const items = vmode === 'virtual' ? v.getVirtualItems().map(vi => ({ i: vi.index, top: vi.start })) : vmode === 'plain' ? L.lanes.map((_, i) => ({ i, top: i * ROW_H })) : [];
+  // Keep the active descendant mounted outside the virtual window without enlarging the connector overlay.
+  const drawn = vmode === 'virtual' && selLane >= 0 && !items.some(item => item.i === selLane)
+    ? [...items, { i: selLane, top: selLane * ROW_H }].sort((a, b) => a.i - b.i)
+    : items;
   const first = items[0]?.i ?? 0;
   const last = items[items.length - 1]?.i ?? -1;
   const top = items[0]?.top ?? 0;
@@ -297,7 +302,7 @@ function TimelineInner({ cap, queue }: { cap: LoadedCapture; queue: QueueItem[] 
       plural(lane.ticks.length, 'event'), sev ? `flagged ${SEVERITY_LABEL[sev].toLowerCase()}` : '',
     ].filter(Boolean).join(', ');
     return (
-      <div key={lane.id} role="option" aria-selected={lane.id === selected} aria-label={said} data-lane={i} style={style}
+      <div key={lane.id} role="option" id={laneOptionId(lane.id)} aria-selected={lane.id === selected} aria-label={said} data-lane={i} style={style}
         className={`lrow${lane.ghost ? ' ghost' : ''}${lane.id === selected ? ' sel' : ''}${future ? ' future' : ''}${moment?.lane === i ? ' now' : ''}`}
         onClick={() => { select(lane.id); }}>
         <div className="llabel" style={{ paddingLeft: 8 + Math.min(lane.depth, MAX_INDENT) * 12 }} title={name}>
@@ -393,9 +398,10 @@ function TimelineInner({ cap, queue }: { cap: LoadedCapture; queue: QueueItem[] 
             {now !== null && now >= w[0] && now <= w[1] && <path className="ruler-now" d={`M${X(now) - 5} 12h10l-5 8z`} />}
           </svg>
         </div>
-        <div ref={scroller} role="listbox" aria-label="Process lanes" tabIndex={0} className={`qscroll lscroll roots-${mode}`} onKeyDown={onKey}>
+        <div ref={scroller} role="listbox" aria-label="Process lanes" tabIndex={0} className={`qscroll lscroll roots-${mode}`} onKeyDown={onKey}
+          aria-activedescendant={selected !== null && selLane >= 0 && vmode !== 'pending' ? laneOptionId(selected) : undefined}>
           <div style={{ height: L.lanes.length * ROW_H, position: 'relative' }}>
-            {items.map(({ i, top: y }) => renderRow(i, { position: 'absolute', top: 0, left: 0, right: 0, height: ROW_H, transform: `translateY(${y}px)` }))}
+            {drawn.map(({ i, top: y }) => renderRow(i, { position: 'absolute', top: 0, left: 0, right: 0, height: ROW_H, transform: `translateY(${y}px)` }))}
             {last >= first && (
               <svg className="lane-roots" aria-hidden="true" width={chartW} height={(last - first + 1) * ROW_H}
                 style={{ position: 'absolute', left: LABEL_W, top }}>

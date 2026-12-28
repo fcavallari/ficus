@@ -3492,6 +3492,40 @@ test('the Timeline tab lays out the flagged lineage as lanes, replays moments an
   expect(within(screen.getByRole('region', { name: 'Selected process' })).getByRole('heading', { level: 2 })).toHaveTextContent(name);
 });
 
+test('Timeline keeps the keyboard-selected lane as its active descendant after scrolling away', async () => {
+  const layout = fakeLayout();
+  try {
+    const model = capture(Array.from({ length: 100 }, (_, i) => {
+      const id = `${1000 + i}:1`;
+      return proc(id, [synthImg({ token: id, path: '/usr/bin/helper', seq: i, isPlatform: true })]);
+    }));
+    runLoadMock.mockResolvedValue({ fingerprint: 'many-lanes', fileName: 'timeline.jsonl', size: 1, model, analysis: analyze(model) });
+    await openWith(await openStore());
+    await drop('synthetic-lab.jsonl');
+    await user.click(screen.getByRole('tab', { name: 'Timeline' }));
+    const list = screen.getByRole('listbox', { name: 'Process lanes' });
+    list.focus();
+    await user.keyboard('{ArrowDown}');
+    const selected = within(list).getByRole('option', { selected: true });
+    const id = list.getAttribute('aria-activedescendant');
+    expect(id).toBeTruthy();
+    expect(document.getElementById(id!)).toBe(selected);
+    expect(list).toHaveFocus();
+
+    layout.scrollTo.mockClear();
+    list.scrollTop = 80 * 28;
+    fireEvent.scroll(list);
+    await waitFor(() => {
+      expect(list.querySelector('[data-lane="80"]')).toBeInTheDocument();
+      expect(list.querySelector('[data-lane="1"]')).not.toBeInTheDocument();
+    });
+    expect(list).toHaveAttribute('aria-activedescendant', id);
+    expect(list).toContainElement(selected);
+    expect(layout.scrollTo).not.toHaveBeenCalled();
+    expect(Number(list.querySelector('.lane-roots')?.getAttribute('height'))).toBeLessThan(40 * 28);
+  } finally { layout.restore(); }
+});
+
 test('importing a file that marks a shell routine asks first, and imports nothing when declined', async () => {
   const store = await openStore();
   const s = await store.createSession('lab');
