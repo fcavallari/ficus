@@ -121,7 +121,10 @@ export function haystack(cap: LoadedCapture, q: QueueItem): string {
   if (q.procId !== null) {
     for (const id of q.members) {
       const p = cap.model.processes.get(id);
-      for (const i of p?.images ?? []) parts.push(i.path, i.signingId, i.teamId, i.script, ...(i.args ?? []));
+      for (const i of p?.images ?? []) {
+        parts.push(i.path, i.signingId, i.teamId, i.script);
+        for (const arg of i.args ?? []) parts.push(arg);
+      }
     }
   } else {
     const item = persistenceItem(cap.model, q.persistenceId);

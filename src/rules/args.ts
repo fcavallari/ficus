@@ -22,7 +22,10 @@ export function parseOpts(args: string[], spec: OptSpec): ParsedOpts {
   const out: ParsedOpts = { shorts: [], longs: [], positionals: [] };
   for (let i = 0; i < args.length; i++) {
     const x = args[i]!;
-    if (x === '--') { out.positionals.push(...args.slice(i + 1)); break; }
+    if (x === '--') {
+      for (let j = i + 1; j < args.length; j++) out.positionals.push(args[j]!);
+      break;
+    }
     if (x.startsWith('--')) {
       const eq = x.indexOf('=');
       const name = eq > 0 ? x.slice(0, eq) : x;
