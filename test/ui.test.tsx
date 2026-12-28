@@ -2624,6 +2624,35 @@ test('a saved copy that matches this browser opens the session without asking', 
   expect(screen.queryByRole('region', { name: /Saved copy/ })).not.toBeInTheDocument();
 });
 
+test('a late backup lookup cannot switch back after the user opens a new session', async () => {
+  const store = await openStore();
+  await store.createSession('old session');
+  const list = vi.spyOn(store, 'listSessions');
+  const dir = fakeFolder('cases');
+  folderBrowser(dir);
+  folderMemory.dir = dir;
+  let lookupStarted!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>(resolve => { lookupStarted = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  vi.spyOn(dir, 'values').mockImplementation(async function* () {
+    lookupStarted();
+    await gate;
+  });
+
+  render(<App store={store} />);
+  await user.click(await screen.findByRole('button', { name: 'old session' }));
+  await started;
+  await newSession('new session');
+  const heading = await screen.findByRole('heading', { level: 1, name: 'new session' });
+  const reads = list.mock.calls.length;
+
+  await act(async () => { release(); await gate; });
+  expect(list).toHaveBeenCalledTimes(reads);
+  expect(heading).toBeInTheDocument();
+  expect(screen.queryByRole('heading', { level: 1, name: 'old session' })).not.toBeInTheDocument();
+});
+
 test('when access to the save folder is refused, the session opens without looking', async () => {
   const { store, s } = await savedCopyThatDiffers();
   const refused = fakeFolder('cases', {}, 'denied');

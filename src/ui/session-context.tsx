@@ -91,7 +91,7 @@ export interface SessionCtx {
   exportOpts: { includeEnv: boolean; redactArgs: boolean };
   setExportOpts(patch: Partial<{ includeEnv: boolean; redactArgs: boolean }>): void;
   /** Opens the session and, if given, starts reading its capture files once it is open. */
-  openSession(id: string, acquire?: CaptureSource): Promise<void>;
+  openSession(id: string, acquire?: CaptureSource, navigation?: AbortSignal): Promise<void>;
   closeSession(): void;
   /** `handles[i]`, where given, is where `files[i]` came from: it is remembered so the capture can be reloaded. */
   loadFiles(files: File[], handles?: (CaptureFileHandle | null)[]): Promise<void>;
@@ -535,25 +535,26 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     }
   }, [loadSources]);
 
-  const openSession = useCallback(async (id: string, acquire?: CaptureSource) => {
-    if (sessionMutations.current.has(id)) return;
+  const openSession = useCallback(async (id: string, acquire?: CaptureSource, navigation?: AbortSignal) => {
+    if (sessionMutations.current.has(id) || navigation?.aborted) return;
     const request = { id, routineRevision: 0 };
     openRequest.current = request;
+    const current = () => openRequest.current === request && !navigation?.aborted;
     const saving = pendingEdits.current.get(id);
     let s: Session | undefined;
     let recs: CaptureRec[]; let vs: Verdict[]; let rs: RoutineRec[];
     try {
       s = (await store.listSessions()).find(x => x.id === id);
-      if (!s || openRequest.current !== request) return;
+      if (!s || !current()) return;
       let routineRevision = request.routineRevision;
       [recs, vs, rs] = await Promise.all([store.listCaptures(id), store.listVerdicts(id), store.listRoutine(id)]);
       // A mark can commit after the routine read starts, even while this session is closed.
-      while (openRequest.current === request && routineRevision !== request.routineRevision) {
+      while (current() && routineRevision !== request.routineRevision) {
         routineRevision = request.routineRevision;
         rs = await store.listRoutine(id);
       }
-    } catch (e) { report('Could not open the session', e); return; }
-    if (openRequest.current !== request) return;
+    } catch (e) { if (current()) report('Could not open the session', e); return; }
+    if (!current()) return;
     gen.current++;   // loads still running for the previous session are now stale: stop their workers
     cancelLoads();
     queue.current = Promise.resolve();   // …and the new session's loads must not wait for them

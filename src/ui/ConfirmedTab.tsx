@@ -6,7 +6,7 @@ import { useSession } from './session-context';
 import { foldByRow } from './triage-model';
 
 /** File input that imports a session export as a new session. */
-export function ImportSession() {
+export function ImportSession({ onOpen }: { onOpen?: (id: string) => void } = {}) {
   const c = useSession();
   const [done, setDone] = useState<{ id: string; name: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -23,7 +23,7 @@ export function ImportSession() {
       <label className="filebtn" data-own-drop>Import session <input type="file" accept="application/json,.json"
         onChange={e => { void onFile(e.target.files?.[0]); e.target.value = ''; }} /></label>
       {done && (
-        <p role="status">Imported as “{done.name}”. <button onClick={() => { void c.openSession(done.id); }}>Open</button></p>
+        <p role="status">Imported as “{done.name}”. <button onClick={() => { void (onOpen ?? c.openSession)(done.id); }}>Open</button></p>
       )}
       {error && <p role="alert" className="error">{error}</p>}
     </div>
