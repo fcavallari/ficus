@@ -49,11 +49,13 @@ vi.mock('../src/session/folder', async importOriginal => ({
 }));
 // Same for remembered capture files: kept in a map, keyed `${sessionId}|${fingerprint}`.
 const captureFileMemory = vi.hoisted(() => new Map<string, unknown>());
+const hydrateCaptureFiles = vi.hoisted(() => vi.fn(async (files: Map<string, unknown>) => files));
 vi.mock('../src/session/capture-files', async importOriginal => ({
   ...await importOriginal<typeof import('../src/session/capture-files')>(),
   rememberCaptureFile: async (sid: string, fp: string, h: unknown) => { captureFileMemory.set(`${sid}|${fp}`, h); },
-  rememberedCaptureFiles: async (sid: string) => new Map([...captureFileMemory].filter(([k]) => k.startsWith(`${sid}|`))
-    .map(([k, h]) => [k.slice(sid.length + 1), h])),
+  rememberedCaptureFiles: async (sid: string) => hydrateCaptureFiles(
+    new Map([...captureFileMemory].filter(([k]) => k.startsWith(`${sid}|`)).map(([k, h]) => [k.slice(sid.length + 1), h])),
+  ),
   forgetCaptureFiles: async (sid: string) => { for (const k of [...captureFileMemory.keys()]) if (k.startsWith(`${sid}|`)) captureFileMemory.delete(k); },
 }));
 /** A file handle as Chromium gives one, for a fixture; `state` answers both permission calls; `gone` makes it unreadable. */
@@ -115,6 +117,7 @@ beforeEach(() => {
   folderMemory.dir = null;
   delete (window as { showDirectoryPicker?: unknown }).showDirectoryPicker;
   captureFileMemory.clear();
+  hydrateCaptureFiles.mockReset();
   delete (window as { showOpenFilePicker?: unknown }).showOpenFilePicker;
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); history.replaceState(null, '', location.pathname); });
@@ -2851,6 +2854,35 @@ test('captures added through the browser’s picker are remembered; Reload all c
   await headerShows('111 events');
   await waitFor(() => { expect(screen.queryByText(/^Re-add/)).not.toBeInTheDocument(); });
   for (const h of handles) expect(h.getFile).toHaveBeenCalledTimes(2);
+});
+
+test('delayed capture handle restoration keeps a replacement picked after reopening', async () => {
+  const old = fileHandle('synthetic-lab.jsonl');
+  handleBrowser([old]);
+  const sid = await openWith(await openStore());
+  await user.click(screen.getByRole('button', { name: 'Choose capture files' }));
+  await headerShows('111 events');
+  const fp = ctx.active!;
+  act(() => { ctx.closeSession(); });
+
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  hydrateCaptureFiles.mockImplementationOnce(async files => {
+    await gate;
+    return files;
+  });
+  await act(async () => { await ctx.openSession(sid); });
+  expect(hydrateCaptureFiles).toHaveBeenLastCalledWith(new Map([[fp, old]]));
+  const replacement = fileHandle('synthetic-lab.jsonl');
+  handleBrowser([replacement]);
+  await user.click(screen.getByRole('button', { name: 'Choose capture files' }));
+  await headerShows('111 events');
+  await act(async () => { release(); });
+
+  expect(ctx.captureFiles.get(fp)).toBe(replacement);
+  await user.click(screen.getByRole('button', { name: 'Reload all captures' }));
+  await waitFor(() => { expect(replacement.getFile).toHaveBeenCalledTimes(2); });
+  expect(old.getFile).toHaveBeenCalledOnce();
 });
 
 test.each([

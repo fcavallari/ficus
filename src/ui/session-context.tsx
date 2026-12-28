@@ -588,7 +588,9 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     setSession(s); setCapRecs(recs); setAllVerdicts(state.latest); setRoutine(rs); setCaptureFiles(new Map());
     if (handlesSupported()) {
       // Best-effort: without them the captures are re-added by hand, as in browsers that have no handles.
-      rememberedCaptureFiles(id).then(m => { if (openRequest.current === request) setCaptureFiles(m); }, () => { /* see above */ });
+      rememberedCaptureFiles(id).then(remembered => {
+        if (openRequest.current === request) setCaptureFiles(current => new Map([...remembered, ...current]));
+      }, () => { /* see above */ });
     }
     setCaptures(new Map()); setActiveFp(null); setView('triage'); setSelected(null); setSelectedItem(null); setFocus(null); setTriageFilters(DEFAULT_FILTERS); setProgress(null); setLoadError(null);
     setTriageOrigin(null); setLastVerdict(null);
