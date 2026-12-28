@@ -68,7 +68,7 @@ test('pressing the verdict on any member acts on the whole group', async () => {
 
 test('a note belongs to the one process it was written on', async () => {
   const store = await open();
-  await act(async () => { await ctx.setNote('201:1', 'second pass', ctx.active!); });
+  await act(async () => { await ctx.setNote('201:1', 'second pass', ctx.active!, ctx.session!.id); });
   await act(async () => { await ctx.toggleVerdict('200:1', 'confirmed'); });
   const notes = new Map((await store.listVerdicts(ctx.session!.id, ctx.active!)).map(v => [v.procKey, v.note]));
   expect(notes.get('201:1')).toBe('second pass');
@@ -88,7 +88,7 @@ test('a note queued behind a failed group verdict does not apply it to one membe
   vi.spyOn(store, 'setVerdicts').mockRejectedValueOnce(new Error('batch failed'));
   await act(async () => {
     const group = ctx.toggleVerdict('200:1', 'confirmed');
-    const note = ctx.setNote('201:1', 'member note', ctx.active!);
+    const note = ctx.setNote('201:1', 'member note', ctx.active!, ctx.session!.id);
     await Promise.all([group, note]);
   });
   expect(await store.listVerdicts(ctx.session!.id)).toMatchObject([{ procKey: '201:1', status: 'unreviewed', note: 'member note' }]);

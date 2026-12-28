@@ -313,12 +313,11 @@ function ContextOnly({ findings }: { findings: Finding[] }) {
 const NOTE_DEBOUNCE_MS = 500;
 
 /**
- * The note saves while typing (debounced), on blur, when the pane goes away and when the page is hidden. The save always
- * goes to the capture and process the note was opened on (`fingerprint`, `vkey`), never to whatever is active by then:
- * a capture that finishes loading switches the active capture and unmounts this field while the user is still typing.
+ * The note saves while typing (debounced), on blur, when the pane goes away and when the page is hidden.
+ * Each draft belongs to the session, capture revision and process or launch item that opened the editor.
  */
-function Note({ vkey, fingerprint, saved, noteRef, revision }: {
-  vkey: string; fingerprint: string; saved: string; noteRef: RefObject<HTMLTextAreaElement | null>;
+function Note({ sessionId, vkey, fingerprint, saved, noteRef, revision }: {
+  sessionId: string; vkey: string; fingerprint: string; saved: string; noteRef: RefObject<HTMLTextAreaElement | null>;
   revision?: CaptureRevision;
 }) {
   const { registerNoteFlush, setNote, savedNoteAfterFailure, captureEditLocked } = useSession();
@@ -346,7 +345,7 @@ function Note({ vkey, fingerprint, saved, noteRef, revision }: {
     clearTimeout(timer.current);
     timer.current = undefined;
     const text = textRef.current;
-    const failed = live.current.savedNoteAfterFailure(vkey, fingerprint);
+    const failed = live.current.savedNoteAfterFailure(vkey, fingerprint, sessionId);
     const changed = edited.current;
     edited.current = false;
     if (text === pending.current?.text) return;
@@ -354,7 +353,7 @@ function Note({ vkey, fingerprint, saved, noteRef, revision }: {
     if (!pending.current && text === (failed ?? savedRef.current) && (failed === undefined || !changed)) return;
     const request = { text };
     pending.current = request;
-    void live.current.setNote(vkey, text, fingerprint, revision).then(committed => {
+    void live.current.setNote(vkey, text, fingerprint, sessionId, revision).then(committed => {
       if (pending.current !== request) return;
       pending.current = null;
       if (committed) savedRef.current = text;
@@ -374,7 +373,7 @@ function Note({ vkey, fingerprint, saved, noteRef, revision }: {
     edited.current = true;
   };
   const discard = () => {
-    const saved = savedNoteAfterFailure(vkey, fingerprint);
+    const saved = savedNoteAfterFailure(vkey, fingerprint, sessionId);
     if (saved === undefined) return;
     edit(saved);
     flush.current();
@@ -391,7 +390,7 @@ function Note({ vkey, fingerprint, saved, noteRef, revision }: {
           }}
           onBlur={e => { if (!discardRef.current || e.relatedTarget !== discardRef.current) flush.current(); }} />
       </label>
-      {savedNoteAfterFailure(vkey, fingerprint) !== undefined && (
+      {savedNoteAfterFailure(vkey, fingerprint, sessionId) !== undefined && (
         <button ref={discardRef} className="link small" disabled={captureEditLocked} onClick={discard}>Discard failed note edit</button>
       )}
     </>
@@ -424,8 +423,9 @@ function Actions({ vkey, p, status, statusLabel = 'Verdict', noteRef }: {
       </div>
       {p && <p className="muted small">“Treat as routine” hides every run of this program, in every capture of this session, except rows with a high or persistence finding.</p>}
       {keptWhy && <p className="small warn">This program is marked routine, but this row stays visible: {keptWhy}.</p>}
-      <Note key={`${fingerprint}:${revision?.contentHash}:${vkey}`} vkey={vkey} fingerprint={fingerprint} revision={revision}
-        saved={verdict?.note ?? ''} noteRef={noteRef} />
+      {c.session && <Note key={`${c.session.id}:${fingerprint}:${revision?.contentHash}:${vkey}`}
+        sessionId={c.session.id} vkey={vkey} fingerprint={fingerprint} revision={revision}
+        saved={verdict?.note ?? ''} noteRef={noteRef} />}
       <p className="muted small">
         {showShortcuts && <>Press <kbd>n</kbd> to jump to the note. </>}
         Press the same verdict again to clear it once every member of the row has it.

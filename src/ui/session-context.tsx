@@ -119,9 +119,9 @@ export interface SessionCtx {
    */
   toggleVerdict(procId: ProcId, pressed: 'confirmed' | 'benign', fingerprint?: string): Promise<void>;
   /** Saves only the note. Resolves true once the note is stored. */
-  setNote(procId: ProcId, note: string, fingerprint: string, revision?: CaptureRevision): Promise<boolean>;
+  setNote(procId: ProcId, note: string, fingerprint: string, ownerId: string, revision?: CaptureRevision): Promise<boolean>;
   /** The last saved text for a note with a failed edit. */
-  savedNoteAfterFailure(procId: ProcId, fingerprint: string): string | undefined;
+  savedNoteAfterFailure(procId: ProcId, fingerprint: string, ownerId: string): string | undefined;
   /** Resolves false when refused (no program identity) or declined at the risky-program prompt. */
   addRoutine(img: Image): Promise<boolean>;
   removeRoutine(key: string): Promise<void>;
@@ -339,7 +339,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     return s;
   }, [store, refreshSessions, refreshPersisted, report]);
 
-  const closeSession = useCallback(() => {
+  const resetSession = useCallback(() => {
     sessionId.current = null;
     openRequest.current = null;
     gen.current++;
@@ -351,6 +351,11 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     setTriageOrigin(null); setLastVerdict(null);
     void refreshSessions();
   }, [refreshSessions, cancelLoads]);
+
+  const closeSession = useCallback(() => {
+    noteFlush.current?.();
+    resetSession();
+  }, [resetSession]);
 
   const renameSession = useCallback(async (id: string, name: string) => {
     try { await store.renameSession(id, name); } catch (e) { report('Could not rename the session', e); return; }
@@ -378,9 +383,9 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
   const deleteSession = useCallback(async (id: string) => {
     try { await mutateSession(id, () => store.deleteSession(id)); } catch (e) { report('Could not delete the session', e); return; }
     if (handlesSupported()) forgetCaptureFiles(id).catch(() => { /* a stray handle only takes a few bytes */ });
-    if (sessionId.current === id) closeSession();
+    if (sessionId.current === id) resetSession();
     else await refreshSessions();
-  }, [store, mutateSession, closeSession, refreshSessions, report]);
+  }, [store, mutateSession, resetSession, refreshSessions, report]);
 
   const importSessionFile = useCallback(async (file: File) => {
     const data = parseExport(await file.text());
@@ -555,6 +560,8 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       }
     } catch (e) { if (current()) report('Could not open the session', e); return; }
     if (!current()) return;
+    // Queue the outgoing draft while its session is still active. Its write can finish after navigation.
+    noteFlush.current?.();
     gen.current++;   // loads still running for the previous session are now stale: stop their workers
     cancelLoads();
     queue.current = Promise.resolve();   // …and the new session's loads must not wait for them
@@ -762,17 +769,18 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     const error = await save([...statuses.keys()], lv.fingerprint, 'status', (prev, id) => ({ status: statuses.get(id)!, note: prev?.note ?? '' }));
     if (error && gen.current === generation && verdictAction.current === action) setLastVerdict(current => current ?? lv);
   }, [save, selectKey]);
-  const setNote = useCallback(async (procId: ProcId, note: string, fingerprint: string, revision?: CaptureRevision) => {
+  const setNote = useCallback(async (procId: ProcId, note: string, fingerprint: string, ownerId: string, revision?: CaptureRevision) => {
+    if (ownerId !== sessionId.current) return false;
     // An editor unmounting after Reload still owns the key from the capture it was opened on.
     const current = latest.current.captures.get(fingerprint) ?? latest.current.capRecs.find(r => r.fingerprint === fingerprint);
     if (revision && (current?.size !== revision.size || current.contentHash !== revision.contentHash)) return false;
     return (await save([procId], fingerprint, 'note', prev => ({ status: prev?.status ?? 'unreviewed', note }))) === null;
   }, [save]);
 
-  const savedNoteAfterFailure = useCallback((procKey: ProcId, fingerprint: string) => {
-    const id = sessionId.current;
+  const savedNoteAfterFailure = useCallback((procKey: ProcId, fingerprint: string, ownerId: string) => {
+    if (ownerId !== sessionId.current) return undefined;
     const key = storedVerdictKey({ fingerprint, procKey });
-    if (id && failedEdits.current.get(id)?.has(verdictEditKey(key, 'note'))) {
+    if (failedEdits.current.get(ownerId)?.has(verdictEditKey(key, 'note'))) {
       return verdictState.current?.stored.get(key)?.note ?? '';
     }
     return undefined;
