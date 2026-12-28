@@ -25,7 +25,7 @@ export interface Store {
   /** Bumps `updated` to now (a capture was added or a verdict changed). No-op for an unknown id. */
   touchSession(id: string): Promise<void>;
   deleteSession(id: string): Promise<void>;
-  /** Same (session, fingerprint) → 'updated': size and counts are refreshed, `added` is kept. */
+  /** Updates a capture in an existing session, keeping its original `added` timestamp on reload. */
   upsertCapture(rec: CaptureRec): Promise<'added' | 'updated'>;
   listCaptures(sessionId: string): Promise<CaptureRec[]>;
   setVerdict(v: Verdict, signal?: AbortSignal, field?: VerdictEdit): Promise<Verdict>;
@@ -228,9 +228,13 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
         captures.get([rec.sessionId, rec.fingerprint]),
         sessions.get(rec.sessionId),
       ]);
+      if (!session) {
+        await tx.done;
+        throw new Error('This session no longer exists. Open another session to load the capture.');
+      }
       await Promise.all([
         captures.put(prev ? { ...rec, added: prev.added } : rec),
-        session && sessions.put({ ...session, updated: nextUpdated(session.updated) }),
+        sessions.put({ ...session, updated: nextUpdated(session.updated) }),
         tx.done,
       ]);
       return prev ? 'updated' : 'added';

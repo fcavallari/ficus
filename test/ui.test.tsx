@@ -3051,6 +3051,28 @@ test('the reimport offer names a shell or download tool that the saved copy woul
   expect(offer).toHaveTextContent('The file marks “curl” routine');
 });
 
+test('deleting a session from another tab while a capture loads rejects the capture write', async () => {
+  const name = 'synthetic-lab.jsonl';
+  handleBrowser([fileHandle(name)]);
+  const store = await openStore();
+  const sid = await openWith(store);
+  let finish!: (capture: LoadedCapture) => void;
+  runLoadMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await user.click(screen.getByRole('button', { name: 'Choose capture files' }));
+  await screen.findByRole('progressbar');
+
+  const otherTab = await openStore();
+  await otherTab.deleteSession(sid);
+  const capture = await loadFixture(name);
+  await act(async () => { finish(capture); });
+  await waitFor(() => { expect(screen.queryByRole('progressbar')).not.toBeInTheDocument(); });
+
+  expect(await store.listCaptures(sid)).toEqual([]);
+  expect(captureFileMemory.size).toBe(0);
+  expect(ctx.capture).toBeNull();
+  expect(screen.getByRole('alert')).toHaveTextContent('This session no longer exists. Open another session to load the capture.');
+});
+
 test('leaving a session while a capture loads stops its worker, and no error is shown', async () => {
   const { store } = await withSession();
   const s2 = await store.createSession('other');
