@@ -68,6 +68,17 @@ test.each(['original', 'destination'] as const)('a Reload with a new fingerprint
   expect(await store.readSession(id)).toEqual(before);
 });
 
+test('adding a new capture cannot replace a different revision that arrived during the load', async () => {
+  const { id } = await store.createSession('lab');
+  const newer = { ...rec(id, 'fp', 200), contentHash: 'newer' };
+  await store.upsertCapture(newer, null);
+  const before = await store.readSession(id);
+
+  await expect(store.upsertCapture({ ...newer, size: 100, contentHash: 'older' }, null)).rejects.toThrow(/changed while it was loading/);
+  expect(await store.readSession(id)).toEqual(before);
+  await expect(store.upsertCapture(newer, null)).resolves.toBe('updated');
+});
+
 test('a failed verdict batch rolls back earlier members and the session timestamp', async () => {
   const s = await store.createSession('batch');
   const first = verdict(s.id, 'fp', 'p1', 'benign');

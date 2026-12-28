@@ -402,21 +402,14 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     const { file, handle, reloadFingerprint } = source;
     const live = () => gen.current === g;
     setProgress({ fileName: file.name, bytes: 0, total: file.size });
-    const previous = reloadFingerprint === undefined ? undefined
-      : (await store.listCaptures(sid)).find(rec => rec.fingerprint === reloadFingerprint);
+    const captures = await store.listCaptures(sid);
+    const requested = captures.find(rec => rec.fingerprint === reloadFingerprint);
     if (!live()) return;
-    if (reloadFingerprint !== undefined && !previous) throw new Error('This capture is no longer in the session.');
-    let cap = await runLoad(file, (bytes, total) => { if (live()) setProgress({ fileName: file.name, bytes, total }); }, signal, previous);
+    if (reloadFingerprint !== undefined && !requested) throw new Error('This capture is no longer in the session.');
+    const cap = await runLoad(file, (bytes, total) => { if (live()) setProgress({ fileName: file.name, bytes, total }); }, signal,
+      requested ?? { candidates: captures });
     if (!live()) return;   // the user left the session while it was loading: drop the result
-    if (reloadFingerprint === undefined && cap.contentHash !== undefined) {
-      // A file already extended by Reload may have a saved key different from its ordinary fingerprint.
-      const captures = await store.listCaptures(sid);
-      if (!live()) return;
-      const matches = captures.filter(rec => rec.size === cap.size && rec.contentHash === cap.contentHash);
-      if (matches.length === 1 && matches[0]!.fingerprint !== cap.fingerprint) {
-        cap = { ...cap, fingerprint: matches[0]!.fingerprint };
-      }
-    }
+    const previous = requested ?? captures.find(rec => rec.fingerprint === cap.fingerprint);
     const rec: CaptureRec = {
       sessionId: sid, fingerprint: cap.fingerprint, fileName: cap.fileName || file.name, size: cap.size,
       events: cap.model.stats.events, processes: cap.model.processes.size, flagged: cap.analysis.queue.length, added: now(),
@@ -435,11 +428,13 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
       rememberCaptureFile(sid, cap.fingerprint, handle).catch(() => { /* it can still be reloaded until the tab closes */ });
       if (live()) setCaptureFiles(m => new Map(m).set(cap.fingerprint, handle));
     };
-    if (previous && cap.reload) {
+    const displayed = latest.current.captures.get(cap.fingerprint) ?? latest.current.capRecs.find(r => r.fingerprint === cap.fingerprint);
+    // An exact re-add of the revision this tab already knows can display while pending reviews finish saving.
+    const refreshReviews = requested || displayed?.size !== cap.size || displayed.contentHash !== cap.contentHash;
+    if (previous && cap.reload && (refreshReviews || previous.size !== cap.size)) {
       const state = verdictState.current;
       if (!state || sessionMutations.current.has(sid)) return;
       const { launchItemKeys } = cap.reload;
-      const displayed = latest.current.captures.get(cap.fingerprint);
       const resolveKey = (key: string) => launchItemKeys.has(key) ? launchItemKeys.get(key)!
         : cap.size > previous.size ? cap.model.tokenIndex.get(key) ?? key : key;
       // Flush the draft and drain queued writes before moving their keys. Lock the old capture while the move is queued.
@@ -476,7 +471,12 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
           }
           if (verdictState.current === state) setAllVerdicts(state.latest);
           if (!live()) return;
-          setCapRecs(recs => recs.map(r => r.fingerprint === rec.fingerprint ? { ...rec, added: previous.added } : r));
+          setCapRecs(recs => {
+            const saved = { ...rec, added: previous.added };
+            return recs.some(r => r.fingerprint === rec.fingerprint)
+              ? recs.map(r => r.fingerprint === rec.fingerprint ? saved : r)
+              : [...recs, saved];
+          });
           setLastVerdict(last => last?.fingerprint === rec.fingerprint && (
             displayed?.contentHash !== previous.contentHash || last.restore.some(v => resolveKey(v.procKey) !== v.procKey)
           ) ? null : last);
@@ -487,7 +487,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
         setReloadCommit(current => current === commit ? null : current);
       }
     } else {
-      await store.upsertCapture(rec, previous);
+      await store.upsertCapture(rec, previous ?? null);
       rememberHandle();
       if (!live()) return;
       const recs = await store.listCaptures(sid);

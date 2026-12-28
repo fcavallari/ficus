@@ -238,10 +238,9 @@ test('a stored capture that is not loaded asks for a re-add; a matching drop res
   expect((await store.listCaptures(s.id))[0]!.size).toBe(demo.size);
 
   await user.upload(screen.getByLabelText(/capture files/i), dropped('synthetic-lab.jsonl'));
-  await headerShows('111 events');
-  expect(await store.listCaptures(s.id)).toHaveLength(2);
   const switcher = screen.getByLabelText(/capture/i, { selector: 'select' });
-  expect(within(switcher).getAllByRole('option')).toHaveLength(2);
+  await waitFor(() => { expect(within(switcher).getAllByRole('option')).toHaveLength(2); });
+  expect(await store.listCaptures(s.id)).toHaveLength(2);
 });
 
 test('switching to a capture that is not loaded shows the re-add prompt instead of tabs', async () => {
@@ -2842,6 +2841,58 @@ test.each(['process', 'launch item'] as const)('Reload keeps the saved review on
     expect(ctx.verdicts.get(newKey)?.note).toBe('Reviewed before Reload');
     expect(ctx.verdicts.has(oldKey)).toBe(false);
   }
+});
+
+test.each(['picker', 'drop'] as const)('manual re-add through the %s moves the note with its launch item', async method => {
+  const name = 'synthetic-lab.jsonl';
+  const emitter = { audit_token: { pid: 900, pidversion: 1 } };
+  const record = (machTime: number, event: object) => JSON.stringify({
+    telemetry_version: '1', mach_time: machTime, process: emitter, event,
+  }) + '\n';
+  const item = (label: string) => ({ btm_launch_item_add: {
+    item: { item_type: 3, item_url: `file:///Users/user/Library/LaunchAgents/${label}.plist` }, executable_path: '/bin/sh',
+  } });
+  // The first 200 records give both versions the same ordinary fingerprint.
+  const initial = Array.from({ length: 199 }, (_, i) => record(i, { write: { target: { path: '/tmp/log' } } })).join('') +
+    record(200, item('reviewed'));
+  const file = (body: string) => new NodeFile([body], name) as unknown as File;
+  const handle = fileHandle(name);
+  if (method === 'picker') handleBrowser([handle]);
+  const add = async (input: File) => {
+    if (method === 'picker') {
+      handle.getFile.mockResolvedValueOnce(input);
+      await user.click(screen.getByRole('button', { name: /^(Choose|Add) capture files$/ }));
+    } else {
+      fireEvent.drop(screen.getByRole('heading', { level: 1, name: 'ctx' }),
+        { dataTransfer: { types: ['Files'], files: [input] } });
+    }
+  };
+  runLoadMock.mockImplementation((input, progress, _signal, previous) => loadCapture(input, progress, previous));
+
+  const store = await openStore();
+  const sid = await openWith(store);
+  await add(file(initial));
+  await headerShows('200 events');
+  const fingerprint = ctx.active!;
+  await act(async () => { await ctx.setVerdict('i:btm:199', 'confirmed', 'Reviewed before re-add'); });
+
+  await add(file(initial + record(199, item('late'))));
+  await headerShows('201 events');
+  expect(ctx.active).toBe(fingerprint);
+  expect(ctx.capture?.model.persistence.map(item => [item.id, item.plistPath?.split('/').at(-1)])).toEqual([
+    ['btm:199', 'late.plist'], ['btm:200', 'reviewed.plist'],
+  ]);
+  const reviews = [{ procKey: 'i:btm:200', status: 'confirmed', note: 'Reviewed before re-add' }];
+  expect(await store.listVerdicts(sid)).toMatchObject(reviews);
+  expect(ctx.verdicts.get('i:btm:200')).toMatchObject(reviews[0]!);
+  expect(ctx.verdicts.has('i:btm:199')).toBe(false);
+
+  // A rewrite after the fingerprint's first 200 records must leave the saved capture alone.
+  const saved = await store.listCaptures(sid);
+  await add(file(initial + record(199, item('rewritten'))));
+  expect(await screen.findByText(/earlier contents changed/)).toBeInTheDocument();
+  expect(await store.listCaptures(sid)).toEqual(saved);
+  expect(await store.listVerdicts(sid)).toMatchObject(reviews);
 });
 
 test('Reload flushes the open note and blocks exports while review keys are being committed', async () => {

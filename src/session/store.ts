@@ -32,8 +32,8 @@ export interface Store {
   /** Bumps `updated` to now (a capture was added or a verdict changed). No-op for an unknown id. */
   touchSession(id: string): Promise<void>;
   deleteSession(id: string): Promise<void>;
-  /** Updates a capture in an existing session. For Reload, checks the original capture inside the write transaction. */
-  upsertCapture(rec: CaptureRec, previous?: CaptureIdentity): Promise<'added' | 'updated'>;
+  /** Checks the expected capture in the write transaction. Pass null when no capture was found before loading. */
+  upsertCapture(rec: CaptureRec, previous?: CaptureIdentity | null): Promise<'added' | 'updated'>;
   /** Updates a verified prefix and moves its saved verdicts in the same transaction. */
   reloadCapture(rec: CaptureRec, previous: CaptureIdentity, resolveKey: (key: string) => string | null, signal?: AbortSignal): Promise<Verdict[]>;
   listCaptures(sessionId: string): Promise<CaptureRec[]>;
@@ -217,7 +217,7 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
   };
 
   const writeCapture = async (rec: CaptureRec, reload?: {
-    previous: CaptureIdentity; resolveKey?: (key: string) => string | null;
+    previous: CaptureIdentity | null; resolveKey?: (key: string) => string | null;
   }, signal?: AbortSignal) => {
     const db = await conn();
     signal?.throwIfAborted();
@@ -234,14 +234,16 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
       if (!session) throw new Error('This session no longer exists. Open another session to load the capture.');
       let verdicts: Verdict[] = [];
       const alreadySaved = sameCaptureRevision(prev, rec);
-      if (reload) {
+      if (reload?.previous) {
         const sameKey = rec.fingerprint === reload.previous.fingerprint;
         const source = sameKey ? prev : await captures.get([rec.sessionId, reload.previous.fingerprint]);
         // An identical result may already be saved. A different revision under either key must survive this reload.
         const expectedSource = sameCaptureRevision(source, reload.previous) || (sameKey && alreadySaved);
         if (!expectedSource || (!sameKey && prev && !alreadySaved)) {
-          throw new Error('This capture changed while it was loading. Reload it again.');
+          throw new Error('This capture changed while it was loading. Load the capture again.');
         }
+      } else if (reload && prev && !alreadySaved) {
+        throw new Error('This capture changed while it was loading. Load the capture again.');
       }
       if (reload?.resolveKey) {
         const rows = tx.objectStore('verdicts');
@@ -318,7 +320,7 @@ export async function openStore(name: string = DB_NAME): Promise<Store> {
       ]);
     },
     async upsertCapture(rec, previous) {
-      return (await writeCapture(rec, previous && { previous })).added ? 'added' : 'updated';
+      return (await writeCapture(rec, previous === undefined ? undefined : { previous })).added ? 'added' : 'updated';
     },
     async reloadCapture(rec, previous, resolveKey, signal) {
       return (await writeCapture(rec, { previous, resolveKey }, signal)).verdicts;

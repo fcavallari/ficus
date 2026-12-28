@@ -19,36 +19,54 @@ export interface LoadedCapture {
 
 export type ProgressFn = (bytes: number, total: number) => void;
 export type ReloadIdentity = Pick<LoadedCapture, 'fingerprint' | 'size' | 'contentHash'>;
+/** An explicit Reload target, or the saved captures a manually added file may match. */
+export type CaptureBaseline = ReloadIdentity | { candidates: readonly ReloadIdentity[] };
 
-export async function loadCapture(blob: Blob, onProgress?: ProgressFn, previous?: ReloadIdentity): Promise<LoadedCapture> {
+const hasContentHash = (capture: ReloadIdentity): boolean =>
+  typeof capture.contentHash === 'string' && /^[0-9a-f]{16}$/.test(capture.contentHash);
+
+export async function loadCapture(blob: Blob, onProgress?: ProgressFn, baseline?: CaptureBaseline): Promise<LoadedCapture> {
   const layout = await detectLayout(blob);
   const builder = new ModelBuilder();
   const hash = new Fnv64();
-  const previousHash = typeof previous?.contentHash === 'string' && /^[0-9a-f]{16}$/.test(previous.contentHash)
-    ? previous.contentHash : undefined;
+  const requested = baseline && !('candidates' in baseline) ? baseline : undefined;
+  const candidates = baseline && 'candidates' in baseline ? baseline.candidates : [];
+  // Record the candidate prefix hashes in the same pass that reads the events.
+  const prefixSizes = [...new Set((requested ? [requested] : candidates)
+    .filter(c => hasContentHash(c) && Number.isSafeInteger(c.size) && c.size > 0 && c.size <= blob.size)
+    .map(c => c.size))].sort((a, b) => a - b);
+  const prefixHashes = new Map<number, string>();
+  let nextPrefix = 0;
   let bytesRead = 0;
-  let matchesPrevious = false;
   const onBytes = (bytes: Uint8Array) => {
-    const prefixEnd = previous ? previous.size - bytesRead : 0;
-    if (previousHash && prefixEnd > 0 && prefixEnd <= bytes.length) {
-      hash.add(bytes.subarray(0, prefixEnd));
-      matchesPrevious = hash.hex() === previousHash;
-      hash.add(bytes.subarray(prefixEnd));
-    } else {
-      hash.add(bytes);
+    const end = bytesRead + bytes.length;
+    let start = 0;
+    while (nextPrefix < prefixSizes.length && prefixSizes[nextPrefix]! <= end) {
+      const size = prefixSizes[nextPrefix++]!;
+      const offset = size - bytesRead;
+      hash.add(bytes.subarray(start, offset));
+      prefixHashes.set(size, hash.hex());
+      start = offset;
     }
-    bytesRead += bytes.length;
+    hash.add(bytes.subarray(start));
+    bytesRead = end;
   };
   const stream = layout === 'objects' ? streamObjects : streamLines;
   await stream(blob, line => builder.addLine(line), onProgress, undefined, onBytes);
   const model = builder.finish();
   if (layout === 'objects') model.stats.layout = 'objects';
   if (model.stats.events === 0) throw new Error('No eslogger or Mac Monitor events found in this file');
-  const identity = matchesPrevious && previous
-    ? previous.fingerprint
+  const matchesPrefix = (capture: ReloadIdentity) => hasContentHash(capture) && prefixHashes.get(capture.size) === capture.contentHash;
+  const ordinary = requested && matchesPrefix(requested)
+    ? requested.fingerprint
     : await fingerprint(blob, model.stats.firstSeq, model.stats.firstTime, layout);
-  if (previousHash && previous && !matchesPrevious && identity === previous.fingerprint) {
-    throw new Error('Reload could not verify this capture. The file was shortened or its earlier contents changed.');
+  // An exact copy can use a key retained by an earlier Reload even when its ordinary fingerprint has changed.
+  const exact = candidates.filter(c => c.size === blob.size && matchesPrefix(c));
+  const previous = requested ?? (exact.length === 1 ? exact[0] : candidates.find(c => c.fingerprint === ordinary));
+  const matchesPrevious = previous && matchesPrefix(previous);
+  const identity = matchesPrevious ? previous.fingerprint : ordinary;
+  if (previous && hasContentHash(previous) && !matchesPrevious && ordinary === previous.fingerprint) {
+    throw new Error('Could not verify this capture. The file was shortened or its earlier contents changed.');
   }
   let reload: LoadedCapture['reload'];
   if (matchesPrevious && previous) {
@@ -78,7 +96,7 @@ export async function loadCapture(blob: Blob, onProgress?: ProgressFn, previous?
   };
 }
 
-export interface WorkerIn { file: File; previous?: ReloadIdentity }
+export interface WorkerIn { file: File; previous?: CaptureBaseline }
 
 export type WorkerOut =
   | { type: 'progress'; bytes: number; total: number }
