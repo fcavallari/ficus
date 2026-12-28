@@ -85,7 +85,8 @@ export function ReportStatus({ r, className }: { r: ReportExport; className?: st
 /** On the triage overview: the button with what the files hold, the redaction choice and the captures it would leave out. */
 export function ReportOffer() {
   const c = useSession();
-  const r = useContext(ReportExportContext)!;
+  const r = useContext(ReportExportContext);
+  if (!r) return null;
   const { redactArgs } = c.exportOpts;
   const missing = c.capRecs.filter(x => !c.captures.has(x.fingerprint));
   return (
