@@ -1703,6 +1703,49 @@ test('discarding a failed note keeps export blocked by a failed verdict for the 
   await expect(ctx.prepareExport(sid)(async () => undefined)).rejects.toThrow(/unsaved edits/);
 });
 
+test.each([
+  { otherFailure: false, result: 'exports the saved note' },
+  { otherFailure: true, result: 'still blocks export for a failed verdict' },
+])('discarding an unloaded capture’s failed note $result', async ({ otherFailure }) => {
+  const store = await openStore();
+  const sid = await openWith(store, 300_000);
+  await drop('synthetic-lab.jsonl');
+  const id = firstProc();
+  const fingerprint = ctx.active!;
+  await act(async () => { await ctx.setVerdict(id, 'confirmed', 'saved note'); });
+  const write = vi.spyOn(store, 'setVerdict').mockRejectedValueOnce(new Error('note write failed'));
+  await act(async () => {
+    expect(await ctx.setNote(id, 'failed draft', fingerprint, sid)).toBe(false);
+    if (otherFailure) {
+      write.mockRejectedValueOnce(new Error('status write failed'));
+      await ctx.setVerdict(id, 'benign');
+    }
+  });
+  await drop('synthetic-lab-3.jsonl');
+  expect(ctx.captures.has(fingerprint)).toBe(false);
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  write.mockClear();
+
+  const save = screen.getByRole('button', { name: 'Save session' });
+  await user.click(save);
+  expect(await screen.findByText(/Export blocked.*note write failed/i)).toBeInTheDocument();
+  const notes = screen.getByRole('list', { name: 'Failed notes in unloaded captures' });
+  expect(notes).toHaveTextContent('synthetic-lab.jsonl');
+  await user.click(within(notes).getByRole('button', { name: /^Discard failed note for/ }));
+  await waitFor(() => expect(notes).not.toBeInTheDocument());
+  await user.click(save);
+
+  if (otherFailure) {
+    expect(await screen.findByText(/Export blocked.*status write failed/i)).toBeInTheDocument();
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+  } else {
+    await waitFor(() => expect(URL.createObjectURL).toHaveBeenCalledOnce());
+    const exported = JSON.parse(await readBlob(vi.mocked(URL.createObjectURL).mock.calls[0]![0] as Blob));
+    expect(exported.verdicts).toMatchObject([{ procKey: id, status: 'confirmed', note: 'saved note' }]);
+  }
+  expect(write).not.toHaveBeenCalled();
+});
+
 test('export flushes a note still waiting for its debounce', async () => {
   await openWith(await openStore());
   await drop('synthetic-lab.jsonl');

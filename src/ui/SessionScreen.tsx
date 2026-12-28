@@ -365,6 +365,21 @@ export function SessionScreen() {
       </header>
       <main className={`sheet${over && !bigDrop ? ' over' : ''}`}>
         <StoreErrorBanner />
+        {c.unloadedFailedNotes.length > 0 && (
+          <ul className="captures" aria-label="Failed notes in unloaded captures">
+            {c.unloadedFailedNotes.map(note => {
+              const fileName = duplicateLabels.get(note.fingerprint) ?? c.capRecs.find(r => r.fingerprint === note.fingerprint)?.fileName;
+              const subject = `${note.name} (${note.procKey}) in ${fileName ?? 'an unloaded capture'}`;
+              return (
+                <li key={JSON.stringify([note.fingerprint, note.procKey])}>
+                  Failed note for {subject}.
+                  <button className="link" aria-label={`Discard failed note for ${subject}`}
+                    onClick={() => { void c.discardUnloadedNote(note); }}>Discard failed note</button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
         <div className="title-row">
           <h1>{session.name}</h1>
           {c.capRecs.length > 0 && (
