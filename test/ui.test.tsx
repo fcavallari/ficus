@@ -2729,6 +2729,61 @@ test.each([
   }
 });
 
+test.each(['with', 'without'] as const)('a late Reload cannot overwrite a newer capture saved from another tab (%s a prior content hash)', async hash => {
+  const name = 'synthetic-lab.jsonl';
+  const lines = Array.from({ length: 202 }, (_, i) => JSON.stringify({
+    global_seq_num: i, process: { audit_token: { pid: 800, pidversion: 1 } }, event: { write: { target: { path: '/tmp/output' } } },
+  }) + '\n');
+  const file = (count: number) => new NodeFile(lines.slice(0, count), name) as unknown as File;
+  const original = await loadCapture(file(200));
+  const olderFile = file(201);
+  const newerFile = file(202);
+  const handle = fileHandle(name);
+  handle.getFile.mockResolvedValueOnce(olderFile).mockResolvedValue(newerFile);
+  handleBrowser([handle]);
+
+  const olderStore = await openStore();
+  const newerStore = await openStore();
+  const { id } = await olderStore.createSession('shared capture');
+  const { fingerprint } = original;
+  await olderStore.upsertCapture({ sessionId: id, fingerprint, fileName: name, size: original.size,
+    events: 200, processes: 1, flagged: 0, added: 't', ...(hash === 'with' ? { contentHash: original.contentHash } : {}) });
+  captureFileMemory.set(`${id}|${fingerprint}`, handle);
+
+  let older!: SessionCtx;
+  let newer!: SessionCtx;
+  function OlderTab() { older = useSession(); return null; }
+  function NewerTab() { newer = useSession(); return null; }
+  render(<><SessionProvider store={olderStore}><OlderTab /></SessionProvider>
+    <SessionProvider store={newerStore}><NewerTab /></SessionProvider></>);
+  await act(async () => { await Promise.all([older.openSession(id), newer.openSession(id)]); });
+  await waitFor(() => { expect(older.captureFiles.has(fingerprint) && newer.captureFiles.has(fingerprint)).toBe(true); });
+
+  let olderParsed!: () => void;
+  let releaseOlder!: () => void;
+  const parsed = new Promise<void>(resolve => { olderParsed = resolve; });
+  const gate = new Promise<void>(resolve => { releaseOlder = resolve; });
+  runLoadMock.mockImplementation(async (input, progress, _signal, previous) => {
+    const result = await loadCapture(input, progress, previous);
+    if (input === olderFile) { olderParsed(); await gate; }
+    return result;
+  });
+
+  let late!: Promise<void>;
+  act(() => { late = older.reloadCaptures([fingerprint]); });
+  try {
+    await parsed;
+    await act(async () => { await newer.reloadCaptures([fingerprint]); });
+    expect(newer.capture?.model.stats.events).toBe(202);
+  } finally {
+    await act(async () => { releaseOlder(); await late; });
+  }
+  expect(await olderStore.listCaptures(id)).toMatchObject([{ fingerprint, size: newerFile.size, events: 202,
+    contentHash: newer.capture?.contentHash }]);
+  expect(older.capture).toBeNull();
+  expect(older.loadError).toMatch(/capture changed while it was loading/i);
+});
+
 test.each(['process', 'launch item'] as const)('Reload keeps the saved review on a %s whose key changed', async kind => {
   const process = (pid: number, pidversion: number, path: string) => ({
     audit_token: { pid, pidversion }, executable: { path },

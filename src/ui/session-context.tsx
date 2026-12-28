@@ -405,6 +405,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
     const previous = reloadFingerprint === undefined ? undefined
       : (await store.listCaptures(sid)).find(rec => rec.fingerprint === reloadFingerprint);
     if (!live()) return;
+    if (reloadFingerprint !== undefined && !previous) throw new Error('This capture is no longer in the session.');
     let cap = await runLoad(file, (bytes, total) => { if (live()) setProgress({ fileName: file.name, bytes, total }); }, signal, previous);
     if (!live()) return;   // the user left the session while it was loading: drop the result
     if (reloadFingerprint === undefined && cap.contentHash !== undefined) {
@@ -486,7 +487,7 @@ export function SessionProvider({ store, maxLoadedBytes = MAX_LOADED_BYTES, chil
         setReloadCommit(current => current === commit ? null : current);
       }
     } else {
-      await store.upsertCapture(rec);
+      await store.upsertCapture(rec, previous);
       rememberHandle();
       if (!live()) return;
       const recs = await store.listCaptures(sid);

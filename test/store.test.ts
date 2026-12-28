@@ -56,6 +56,18 @@ test('Reload merges reviews that now belong to one exec chain and can be retried
   ]);
 });
 
+test.each(['original', 'destination'] as const)('a Reload with a new fingerprint preserves a changed %s capture', async key => {
+  const { id } = await store.createSession('lab');
+  const original = { ...rec(id, 'original', 100), contentHash: 'original' };
+  const destination = { ...rec(id, 'destination', 120), contentHash: 'destination' };
+  await store.upsertCapture(original);
+  await store.upsertCapture({ ...rec(id, key, 200), contentHash: 'newer' });
+  const before = await store.readSession(id);
+
+  await expect(store.upsertCapture(destination, original)).rejects.toThrow(/capture changed while it was loading/i);
+  expect(await store.readSession(id)).toEqual(before);
+});
+
 test('a failed verdict batch rolls back earlier members and the session timestamp', async () => {
   const s = await store.createSession('batch');
   const first = verdict(s.id, 'fp', 'p1', 'benign');
