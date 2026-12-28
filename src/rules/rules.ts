@@ -464,10 +464,14 @@ export function launchTarget(item: PersistenceItem): { path: string; isApp: bool
 
 interface ImageIndex { all: Image[]; byPath: Map<string, Image[]>; byApp: Map<string, Image[]> }
 const imageIndexes = new WeakMap<CaptureModel, ImageIndex>();
+const registrationsByPath = new WeakMap<CaptureModel, Map<string, PersistenceItem[]>>();
 const APP_DIR = /\.app$/i;
 
-/** Forget the image index of `m`: analyze() calls it first, so a capture edited between two runs is read afresh. */
-export function resetImageIndex(m: CaptureModel): void { imageIndexes.delete(m); }
+/** Rebuild these indexes on demand so analyze() sees changes between runs. */
+export function resetPersistenceIndexes(m: CaptureModel): void {
+  imageIndexes.delete(m);
+  registrationsByPath.delete(m);
+}
 
 /**
  * The images in the capture that ran the program at `key` (lower-cased, normalized), or, for an app, from inside that
@@ -564,6 +568,24 @@ export function persistenceOwner(m: CaptureModel, item: PersistenceItem): { id: 
     return { id: p!.id, via };
   }
   return item.creator !== null && m.processes.has(item.creator) ? { id: item.creator, via: 'creator' } : null;
+}
+
+function registrationsAt(m: CaptureModel, key: string): PersistenceItem[] | undefined {
+  let byPath = registrationsByPath.get(m);
+  if (!byPath) {
+    byPath = new Map();
+    for (const item of m.persistence) {
+      if (item.kind !== 'add') continue;
+      const path = item.plistPath;
+      if (path === null) continue;
+      const normalized = normPath(path).toLowerCase();
+      const list = byPath.get(normalized);
+      if (list) list.push(item);
+      else byPath.set(normalized, [item]);
+    }
+    registrationsByPath.set(m, byPath);
+  }
+  return byPath.get(key);
 }
 
 /** "Evil (pid 900)", or "a standalone launch item" when the registration attaches to no process. */
@@ -978,8 +1000,8 @@ export const RULES: Rule[] = [
         if (!LAUNCH_DIR.test(n) || seen.has(key)) continue;
         seen.add(key);
         if (op.kind === 'write') inPlace.set(target, op.via === 'close');
-        const items = m.persistence.filter(it => it.kind === 'add' && it.plistPath !== null && normPath(it.plistPath).toLowerCase() === key);
-        if (items.length === 0) { unregistered.push(target); continue; }
+        const items = registrationsAt(m, key);
+        if (!items) { unregistered.push(target); continue; }
         const owners = items.map(it => ({ it, owner: persistenceOwner(m, it) }));
         if (owners.some(o => o.owner?.id === p.id)) continue;   // the registration's own finding is on this process
         elsewhere.set(target, [...new Set(owners.map(o => ownerName(m, o.owner, o.it.seq)))].join(', '));
